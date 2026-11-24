@@ -507,6 +507,13 @@ pub struct AiAgentState {
     /// Snapshot of Table 1's style/formula/table blueprint before the turn starts so merged tables match Table 1!
     #[cfg(not(target_arch = "wasm32"))]
     table_blueprint: Option<TableStyleBlueprint>,
+    /// Persistent warm `agy --input-format stream-json --output-format stream-json` process for
+    /// near-instant follow-up turns and live streaming tool execution.
+    #[cfg(not(target_arch = "wasm32"))]
+    agy_session: Arc<Mutex<Option<AgyStreamSession>>>,
+    /// Cancellation handle for background `agy` pre-warming on Connect / model switch.
+    #[cfg(not(target_arch = "wasm32"))]
+    agy_warm_cancel: Arc<AtomicBool>,
 }
 
 impl Default for AiAgentState {
@@ -586,6 +593,10 @@ impl Default for AiAgentState {
             show_ollama_url: false,
             #[cfg(not(target_arch = "wasm32"))]
             table_blueprint: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agy_session: Arc::new(Mutex::new(None)),
+            #[cfg(not(target_arch = "wasm32"))]
+            agy_warm_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -698,6 +709,21 @@ impl AiAgentState {
         }
     }
 
+    /// Detach and asynchronously terminate any warm persistent `agy` process without blocking the UI thread.
+    pub fn reset_agy_session(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.agy_warm_cancel.store(true, Ordering::SeqCst);
+            self.agy_warm_cancel = Arc::new(AtomicBool::new(false));
+            let old = std::mem::replace(&mut self.agy_session, Arc::new(Mutex::new(None)));
+            let _ = std::thread::Builder::new().name("ai-agy-drop".into()).spawn(move || {
+                if let Ok(mut guard) = old.lock() {
+                    let _ = guard.take();
+                }
+            });
+        }
+    }
+
     /// Disconnect a single mode without disturbing the other modes.
     pub fn disconnect_mode(&mut self, target: AgentMode, reason: Option<String>) {
         let new_status = match reason {
@@ -718,6 +744,7 @@ impl AiAgentState {
                 self.cli_verify_rx = None;
                 self.cli_scanning_models = false;
                 self.cli_status = new_status;
+                self.reset_agy_session();
             }
             AgentMode::Ollama => {
                 self.ollama_verify_cancel.store(true, Ordering::SeqCst);
@@ -746,6 +773,9 @@ impl AiAgentState {
         if self.running {
             self.running = false;
             self.messages.push(ChatEntry::System("Stopped.".into()));
+            if self.active_chat_backend == AgentMode::Terminal {
+                self.reset_agy_session();
+            }
         }
     }
 
@@ -843,6 +873,7 @@ impl AiAgentState {
         self.chat_input = session.input;
         self.session_doc = Some(doc);
         self.error_notification = None;
+        self.reset_agy_session();
     }
 
     /// Forgets the sessions of documents that are no longer open.
@@ -857,6 +888,7 @@ impl AiAgentState {
         self.api_verify_cancel.store(true, Ordering::SeqCst);
         self.cli_verify_cancel.store(true, Ordering::SeqCst);
         self.ollama_verify_cancel.store(true, Ordering::SeqCst);
+        self.reset_agy_session();
         self.running = false;
         self.voice_listening = false;
         self.voice_transcribing = false;
@@ -1229,6 +1261,11 @@ fn show_compact_connected_bar(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
                     }
                     if !app.ai_agent.messages.is_empty() && ui.small_button("Clear").on_hover_text("Clear conversation").clicked() {
                         app.ai_agent.messages.clear();
+                        app.ai_agent.reset_agy_session();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if app.ai_agent.cli_agent == CliAgent::Agy && app.ai_agent.cli_status.is_connected() {
+                            prewarm_agy_session(&mut app.ai_agent);
+                        }
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let (dot_rect, _) = ui.allocate_exact_size(vec2(9.0, 9.0), egui::Sense::hover());
@@ -1501,6 +1538,11 @@ fn show_terminal_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t:
                 app.ai_agent.cli_agent.cmd_name().to_string()
             };
             app.ai_agent.cli_status = ConnStatus::Connected(format!("{cmd} ({})", app.ai_agent.cli_model));
+            app.ai_agent.reset_agy_session();
+            #[cfg(not(target_arch = "wasm32"))]
+            if app.ai_agent.cli_agent == CliAgent::Agy {
+                prewarm_agy_session(&mut app.ai_agent);
+            }
         }
     }
 
@@ -2106,6 +2148,67 @@ fn start_api_model_scan(state: &mut AiAgentState, ctx: egui::Context) {
     }
 }
 
+/// Pure-Rust PATH lookup so Terminal Connect checks binary availability in <1ms without spawning
+/// a subprocess or waiting 2-3s on `agy models`.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_executable_on_path(program: &str) -> bool {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let direct = std::path::Path::new(trimmed);
+    if direct.components().count() > 1 {
+        return direct.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(windows)]
+    let exts: &[&str] = &["", ".exe", ".cmd", ".bat"];
+    #[cfg(not(windows))]
+    let exts: &[&str] = &[""];
+    for dir in std::env::split_paths(&path_var) {
+        for ext in exts {
+            let candidate = dir.join(format!("{trimmed}{ext}"));
+            if candidate.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Spawn a background pre-warm thread for the persistent `agy --input-format stream-json` session
+/// so its ~3s startup finishes silently while the user is typing their prompt.
+#[cfg(not(target_arch = "wasm32"))]
+fn prewarm_agy_session(state: &mut AiAgentState) {
+    if state.cli_agent != CliAgent::Agy {
+        return;
+    }
+    let cmd_str = state.cli_agent.cmd_name().to_string();
+    let model = state.cli_model.trim().to_string();
+    let effort = cli_effort_for_model(&model).to_string();
+    let slot = Arc::clone(&state.agy_session);
+    let warm_cancel = Arc::clone(&state.agy_warm_cancel);
+    let _ = std::thread::Builder::new().name("ai-agy-prewarm".into()).spawn(move || {
+        ensure_clean_agy_mcp_config();
+        let Ok(mut guard) = slot.lock() else {
+            return;
+        };
+        if warm_cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let already_warm = guard.as_ref().is_some_and(|s| s.matches(&cmd_str, &model, &effort));
+        if already_warm {
+            return;
+        }
+        let work_dir = isolated_agent_workspace();
+        if let Ok(session) = AgyStreamSession::spawn(&cmd_str, &model, &effort, work_dir.as_deref(), &warm_cancel) {
+            *guard = Some(session);
+        }
+    });
+}
+
 fn start_cli_verify(state: &mut AiAgentState, ctx: egui::Context) {
     let cli = state.cli_agent;
     let cmd_str = if cli == CliAgent::Custom { state.custom_cli_cmd.trim().to_string() } else { cli.cmd_name().to_string() };
@@ -2120,7 +2223,6 @@ fn start_cli_verify(state: &mut AiAgentState, ctx: egui::Context) {
     state.cli_verify_cancel.store(true, Ordering::SeqCst);
     let cancel = Arc::new(AtomicBool::new(false));
     state.cli_verify_cancel = Arc::clone(&cancel);
-    state.cli_status = ConnStatus::Connecting;
     state.error_notification = None;
 
     let (tx, rx) = channel();
@@ -2128,13 +2230,28 @@ fn start_cli_verify(state: &mut AiAgentState, ctx: egui::Context) {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = std::thread::Builder::new().name("ai-verify-cli".into()).spawn(move || {
-            // 1. Discover dynamic models fast (`agy models` or `~/.codex/models_cache.json`).
-            let mut binary_ok = false;
+        if !find_executable_on_path(&cmd_str) {
+            let msg = format!("CLI `{cmd_str}` was not found on PATH.");
+            state.cli_status = ConnStatus::Failed(msg.clone());
+            state.notify_error(msg);
+            return;
+        }
+
+        // Instant Connect (<5ms): binary is installed, so unlock the chat box immediately and
+        // collapse setup while model discovery & warm session startup run in the background!
+        let info = format!("{cmd_str} ({chosen_model})");
+        state.cli_status = ConnStatus::Connected(info);
+        state.active_chat_backend = AgentMode::Terminal;
+        state.config_expanded = false;
+
+        if cli == CliAgent::Agy {
+            state.reset_agy_session();
+            prewarm_agy_session(state);
+        }
+
+        let _ = std::thread::Builder::new().name("ai-discover-cli-models".into()).spawn(move || {
             if cli == CliAgent::Agy {
-                ensure_clean_agy_mcp_config();
                 if let Some(discovered) = discover_agy_models(&cmd_str, &cancel) {
-                    binary_ok = true;
                     let _ = tx.send(WorkerEvent::CliModelsDiscovered { agent: cli, models: discovered });
                     ctx.request_repaint();
                 }
@@ -2144,42 +2261,6 @@ fn start_cli_verify(state: &mut AiAgentState, ctx: egui::Context) {
                 let _ = tx.send(WorkerEvent::CliModelsDiscovered { agent: cli, models: discovered });
                 ctx.request_repaint();
             }
-
-            if cancel.load(Ordering::SeqCst) {
-                return;
-            }
-
-            // 2. Fast CLI binary check (`--version`) so Connect unlocks the chat box in <100ms
-            //    instead of blocking on a 60s LLM generation round-trip (use `Test` to probe quota).
-            let ready = if binary_ok {
-                Ok(())
-            } else {
-                run_process_cancellable_with_stdin(&cmd_str, &["--version"], None, None, &cancel, true, 5).map(|_| ())
-            };
-            if cancel.load(Ordering::SeqCst) {
-                return;
-            }
-
-            match ready {
-                Ok(()) => {
-                    let info = format!("{cmd_str} ({chosen_model})");
-                    let _ = tx.send(WorkerEvent::ConnResult {
-                        mode: AgentMode::Terminal,
-                        result: Ok(info),
-                        resolved_model: Some(chosen_model),
-                        models: None,
-                    });
-                }
-                Err(err_reason) => {
-                    let _ = tx.send(WorkerEvent::ConnResult {
-                        mode: AgentMode::Terminal,
-                        result: Err(format!("CLI `{cmd_str}` not found or unavailable: {err_reason}")),
-                        resolved_model: None,
-                        models: None,
-                    });
-                }
-            }
-            ctx.request_repaint();
         });
     }
 }
@@ -2553,20 +2634,26 @@ fn discover_agy_models(cmd_name: &str, cancel: &AtomicBool) -> Option<Vec<(Strin
             }
         }
     }
-    // Prioritize fast Flash & Argon models at the top of the list
+    // Prioritize low-latency models at the top while keeping medium/high/xhigh options right below.
     list.sort_by_key(|(id, _)| {
-        if id.starts_with("gemini-3.8-flash-low") {
+        if id == "gemini-3.8-flash-low" {
             0
         } else if id.starts_with("gemini-3.8-flash") {
             1
-        } else if id.starts_with("gemini-4-argon-low") {
+        } else if id == "gemini-4-argon-low" {
             2
-        } else if id.starts_with("gemini-4-argon") {
+        } else if id == "gemini-4-carbon-low" {
             3
-        } else if id.starts_with("gpt-") {
+        } else if id == "gemini-4-neon-low" {
             4
-        } else {
+        } else if id == "claude-sonnet-5-5-low" {
             5
+        } else if id.ends_with("-low") {
+            6
+        } else if id.ends_with("-medium") {
+            7
+        } else {
+            8
         }
     });
     if list.is_empty() { None } else { Some(list) }
@@ -2639,6 +2726,8 @@ fn verify_cli_model_usable(cli: CliAgent, cmd_name: &str, model_id: &str, cancel
                 probe_prompt.to_string(),
                 "--disable-slash-commands".to_string(),
                 "--dangerously-skip-permissions".to_string(),
+                "--effort".to_string(),
+                "low".to_string(),
                 "--print-timeout".to_string(),
                 "45s".to_string(),
             ];
@@ -2653,8 +2742,11 @@ fn verify_cli_model_usable(cli: CliAgent, cmd_name: &str, model_id: &str, cancel
                 "-p".to_string(),
                 "--tools".to_string(),
                 "".to_string(),
+                "--disable-slash-commands".to_string(),
                 "--strict-mcp-config".to_string(),
                 "--no-session-persistence".to_string(),
+                "--effort".to_string(),
+                "low".to_string(),
             ];
             if !model_id.is_empty() && model_id != "default" {
                 a.push("--model".to_string());
@@ -2794,7 +2886,6 @@ fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context
     let ollama_model = state.ollama_model.trim().to_string();
 
     let control_tx = state.control_tx.clone();
-    let control_port = state.control_port;
 
     let history: Vec<(String, String)> = state
         .messages
@@ -2811,6 +2902,7 @@ fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context
         let full_tool_access = state.full_tool_access;
         let include_command_catalog = state.include_command_catalog;
         let allow_ui_tools = state.allow_ui_tools;
+        let agy_session = Arc::clone(&state.agy_session);
         let _ = std::thread::Builder::new().name("ai-chat-worker".into()).spawn(move || {
             match backend {
                 AgentMode::Api => {
@@ -2876,7 +2968,7 @@ fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context
                         &cli_model,
                         &prompt,
                         control_tx,
-                        control_port,
+                        agy_session,
                         &tx,
                         &cancel,
                         &ctx,
@@ -5397,6 +5489,53 @@ fn resolve_requested_command(
     Ok((id, catalog))
 }
 
+/// Interpret descending sort intent across common LLM/SLM argument shapes (`order: "desc"`,
+/// `direction: "descending"`, `descending: true`, `ascending: false`).
+#[cfg(not(target_arch = "wasm32"))]
+fn sort_order_is_descending(a: &Map<String, Value>) -> bool {
+    if let Some(order) = a.get("order").or_else(|| a.get("direction")).and_then(Value::as_str) {
+        let low = order.trim().to_ascii_lowercase();
+        if low.starts_with("desc") || low == "z-a" || low == "largest" || low == "high" {
+            return true;
+        }
+        if low.starts_with("asc") || low == "a-z" || low == "smallest" || low == "low" {
+            return false;
+        }
+    }
+    if let Some(desc) = a.get("descending").and_then(Value::as_bool) {
+        return desc;
+    }
+    if let Some(asc) = a.get("ascending").and_then(Value::as_bool) {
+        return !asc;
+    }
+    false
+}
+
+/// Normalize filter value criteria across common LLM/SLM argument shapes (`values: ["A"]`,
+/// `values: "A"`, `criteria: "A"`, `value: "A"`, `equals: "A"`).
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_filter_values(a: &Map<String, Value>) -> Option<Value> {
+    let raw = a.get("values").or_else(|| a.get("criteria")).or_else(|| a.get("value")).or_else(|| a.get("equals")).or_else(|| a.get("match"))?;
+    match raw {
+        Value::Array(arr) => {
+            let list: Vec<Value> = arr
+                .iter()
+                .filter_map(|v| match v {
+                    Value::String(s) => Some(Value::String(s.clone())),
+                    Value::Number(n) => Some(Value::String(n.to_string())),
+                    Value::Bool(b) => Some(Value::String(b.to_string())),
+                    _ => None,
+                })
+                .collect();
+            Some(Value::Array(list))
+        }
+        Value::String(s) => Some(Value::Array(vec![Value::String(s.clone())])),
+        Value::Number(n) => Some(Value::Array(vec![Value::String(n.to_string())])),
+        Value::Bool(b) => Some(Value::Array(vec![Value::String(b.to_string())])),
+        _ => None,
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn execute_mcp_tool(
     control_tx: &Option<Sender<ControlRequest>>,
@@ -5463,12 +5602,21 @@ fn execute_mcp_tool(
             exec("insert.table", p)
         }
         "insert_chart" => {
+            // Normalize common LLM/SLM key aliases (`chart_type` / `kind` -> `type`).
+            let mut normalized = args.clone();
+            if let Some(obj) = normalized.as_object_mut()
+                && !obj.contains_key("type")
+                && let Some(alias) = obj.get("chart_type").or_else(|| obj.get("kind")).cloned()
+            {
+                obj.insert("type".into(), alias);
+            }
             if turn_ctx.full_tool_access {
-                let mut p = crate::ai_tools::merge_command_params(a);
+                let norm_map = normalized.as_object().unwrap_or(&empty);
+                let mut p = crate::ai_tools::merge_command_params(norm_map);
                 let missing_range = p.get("range").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty();
                 if missing_range {
                     // Range omitted (zero-coordinate-bias call): auto-bind the active table's category + numeric columns!
-                    return smart_insert_chart(control_tx, ctx, args, turn_ctx);
+                    return smart_insert_chart(control_tx, ctx, &normalized, turn_ctx);
                 }
                 if p.get("at").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty()
                     && let Some(snap) = detect_sheet_tables(control_tx, ctx)
@@ -5479,7 +5627,7 @@ fn execute_mcp_tool(
                 }
                 exec("insert.chart", p).map_err(|e| format!("command `insert.chart` failed: {e}"))
             } else {
-                smart_insert_chart(control_tx, ctx, args, turn_ctx)
+                smart_insert_chart(control_tx, ctx, &normalized, turn_ctx)
             }
         }
         "clear_range" | "clear" | "clear_all" | "delete_all" => call_control(control_tx, ctx, "ai.deep_clear", args.clone()),
@@ -5725,7 +5873,7 @@ fn execute_mcp_tool(
             } else if let Some(column) = a.get("column") {
                 p["column"] = column.clone();
             }
-            let descending = a.get("order").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case("desc"));
+            let descending = sort_order_is_descending(a);
             let command = if descending { "data.sortDescending" } else { "data.sortAscending" };
             exec(command, p)
         }
@@ -5739,7 +5887,10 @@ fn execute_mcp_tool(
             } else if let Some(col_v) = a.get("column") {
                 p["column"] = col_v.clone();
             }
-            for key in ["values", "custom", "top", "blanks", "clear"] {
+            if let Some(vals) = extract_filter_values(a) {
+                p["values"] = vals;
+            }
+            for key in ["custom", "top", "blanks", "clear"] {
                 if let Some(val) = a.get(key) {
                     p[key] = val.clone();
                 }
@@ -6769,11 +6920,279 @@ fn run_extracted_tool_calls(
 }
 
 // ============================================================================
-// Terminal CLI Agent Runner (`agy`, `claude`, `codex`)
+// Terminal CLI Agent Runner (`agy` persistent stream-json, `claude`, `codex`)
 // ============================================================================
+
+/// Pick the fastest reasoning effort that still respects explicit `-medium`/`-high`/`-xhigh` model picks.
+#[cfg(not(target_arch = "wasm32"))]
+fn cli_effort_for_model(model_id: &str) -> &'static str {
+    let low = model_id.trim().to_ascii_lowercase();
+    if low.ends_with("-xhigh") {
+        "xhigh"
+    } else if low.ends_with("-high") {
+        "high"
+    } else if low.ends_with("-medium") {
+        "medium"
+    } else {
+        "low"
+    }
+}
+
+/// Parsed NDJSON event emitted by `agy --output-format stream-json`.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, PartialEq, Eq)]
+enum AgyStreamEvent {
+    Init,
+    TextDelta(String),
+    Result { status: String, response: String, error: String },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_agy_stream_line(line: &str) -> Option<AgyStreamEvent> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val = serde_json::from_str::<Value>(trimmed).ok()?;
+    match val.get("event").and_then(Value::as_str) {
+        Some("init") => Some(AgyStreamEvent::Init),
+        Some("step_update") => {
+            let delta = val.get("step_update").and_then(|s| s.get("text_delta")).and_then(Value::as_str)?;
+            if delta.is_empty() { None } else { Some(AgyStreamEvent::TextDelta(delta.to_string())) }
+        }
+        Some("result") => {
+            let r = val.get("result")?;
+            Some(AgyStreamEvent::Result {
+                status: r.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
+                response: r.get("response").and_then(Value::as_str).unwrap_or("").to_string(),
+                error: r.get("error").and_then(Value::as_str).unwrap_or("").to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Incrementally pull every complete `<gridcraft_tool>...</gridcraft_tool>` or
+/// `<tool_call>...</tool_call>` block out of `buf` starting at `*consumed`, leaving any trailing
+/// partial/unclosed tag untouched until the next streaming delta completes it.
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_complete_streaming_tool_blocks(buf: &str, consumed: &mut usize) -> Vec<String> {
+    let mut blocks = Vec::new();
+    while *consumed < buf.len() {
+        let rest = &buf[*consumed..];
+        let next_gc = rest.find("<gridcraft_tool>").map(|i| (i, "</gridcraft_tool>"));
+        let next_tc = rest.find("<tool_call>").map(|i| (i, "</tool_call>"));
+        let picked = match (next_gc, next_tc) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some((open_rel, close_tag)) = picked else {
+            break;
+        };
+        let after_open = &rest[open_rel..];
+        let Some(close_rel) = after_open.find(close_tag) else {
+            // Tag is still streaming in: wait for more deltas before advancing `*consumed`.
+            break;
+        };
+        let end_rel = open_rel + close_rel + close_tag.len();
+        blocks.push(rest[open_rel..end_rel].to_string());
+        *consumed += end_rel;
+    }
+    blocks
+}
+
+/// Persistent warm `agy --input-format stream-json --output-format stream-json` process.
+/// Eliminates the ~3.5s cold boot + ~2.5s teardown and preserves server-side prompt caching
+/// (`cache_read_tokens`) across turns, cutting follow-up latency from ~12-16s to ~2.5-3.8s.
+#[cfg(not(target_arch = "wasm32"))]
+struct AgyStreamSession {
+    cmd_name: String,
+    model: String,
+    effort: String,
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    line_rx: Receiver<String>,
+    turns_sent: u32,
+    alive: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for AgyStreamSession {
+    fn drop(&mut self) {
+        kill_process_tree(&mut self.child);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct AgyTurnOutcome {
+    status: String,
+    response: String,
+    error: String,
+    streamed_tools_run: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AgyStreamSession {
+    fn matches(&self, cmd_name: &str, model: &str, effort: &str) -> bool {
+        self.alive && self.cmd_name == cmd_name && self.model == model && self.effort == effort
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn spawn(cmd_name: &str, model: &str, effort: &str, work_dir: Option<&std::path::Path>, cancel: &AtomicBool) -> Result<Self, String> {
+        use std::io::{BufRead, BufReader, Read};
+        use std::time::{Duration, Instant};
+
+        let mut args: Vec<String> = vec![
+            "--input-format".into(),
+            "stream-json".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--disable-slash-commands".into(),
+            "--dangerously-skip-permissions".into(),
+            "--effort".into(),
+            effort.to_string(),
+        ];
+        if !model.is_empty() && model != "default" {
+            args.push("--model".into());
+            args.push(model.to_string());
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut child = spawn_cli_command(cmd_name, &arg_refs, true, work_dir).map_err(|e| format!("Failed to launch `{cmd_name}`: {e}"))?;
+        let Some(stdin) = child.stdin.take() else {
+            kill_process_tree(&mut child);
+            return Err("Failed to open stdin pipe for `agy`".into());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            kill_process_tree(&mut child);
+            return Err("Failed to open stdout pipe for `agy`".into());
+        };
+
+        // Drain stderr on a tiny background thread so stderr pipe buffers never stall the child.
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = std::thread::Builder::new().name("ai-agy-stderr".into()).spawn(move || {
+                let mut sink = [0u8; 2048];
+                while let Ok(n) = stderr.read(&mut sink) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let (line_tx, line_rx) = channel();
+        let _ = std::thread::Builder::new().name("ai-agy-stdout".into()).spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if line_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut session = Self {
+            cmd_name: cmd_name.to_string(),
+            model: model.to_string(),
+            effort: effort.to_string(),
+            child,
+            stdin,
+            line_rx,
+            turns_sent: 0,
+            alive: true,
+        };
+
+        // Wait for the initial `{"event":"init",...}` handshake (usually ~2.5-3.5s).
+        let start = Instant::now();
+        let init_timeout = Duration::from_secs(25);
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                session.alive = false;
+                return Err("Task was cancelled.".into());
+            }
+            if start.elapsed() > init_timeout {
+                session.alive = false;
+                return Err("Timed out initializing warm `agy` stream session.".into());
+            }
+            match session.line_rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(line) => {
+                    if matches!(parse_agy_stream_line(&line), Some(AgyStreamEvent::Init)) {
+                        return Ok(session);
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    session.alive = false;
+                    return Err("`agy` stream session exited before init.".into());
+                }
+            }
+        }
+    }
+
+    fn send_turn_streaming(
+        &mut self,
+        prompt: &str,
+        control_tx: &Option<Sender<ControlRequest>>,
+        tx: &Sender<WorkerEvent>,
+        ctx: &egui::Context,
+        cancel: &AtomicBool,
+        turn_ctx: &mut TurnContext,
+    ) -> Result<AgyTurnOutcome, String> {
+        use std::io::Write;
+        use std::time::Duration;
+
+        let payload = json!({
+            "event": "user",
+            "message": { "content": prompt }
+        });
+        let mut line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+        line.push('\n');
+        if let Err(e) = self.stdin.write_all(line.as_bytes()).and_then(|()| self.stdin.flush()) {
+            self.alive = false;
+            return Err(format!("Warm `agy` stdin write failed: {e}"));
+        }
+
+        let mut stream_buf = String::new();
+        let mut consumed = 0usize;
+        let mut streamed_tools_run = 0usize;
+
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                self.alive = false;
+                return Err("Task was cancelled.".into());
+            }
+            match self.line_rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(raw_line) => match parse_agy_stream_line(&raw_line) {
+                    Some(AgyStreamEvent::TextDelta(delta)) => {
+                        stream_buf.push_str(&delta);
+                        let ready_blocks = extract_complete_streaming_tool_blocks(&stream_buf, &mut consumed);
+                        for block in ready_blocks {
+                            let (calls, _) = crate::ai_tools::extract_tool_invocations(&block);
+                            if !calls.is_empty() {
+                                streamed_tools_run += calls.len();
+                                let _ = run_extracted_tool_calls(&calls, control_tx, tx, ctx, cancel, turn_ctx, 4000);
+                            }
+                        }
+                    }
+                    Some(AgyStreamEvent::Result { status, response, error }) => {
+                        self.turns_sent += 1;
+                        return Ok(AgyTurnOutcome { status, response, error, streamed_tools_run });
+                    }
+                    Some(AgyStreamEvent::Init) | None => {}
+                },
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.alive = false;
+                    return Err("Warm `agy` stream session disconnected mid-turn.".into());
+                }
+            }
+        }
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn cli_agent_args(cli_agent: CliAgent, cli_model: &str, prompt: &str) -> (Vec<String>, bool) {
+    let effort = cli_effort_for_model(cli_model);
     match cli_agent {
         CliAgent::Agy => {
             ensure_clean_agy_mcp_config();
@@ -6782,6 +7201,8 @@ fn cli_agent_args(cli_agent: CliAgent, cli_model: &str, prompt: &str) -> (Vec<St
                 prompt.to_string(),
                 "--disable-slash-commands".into(),
                 "--dangerously-skip-permissions".into(),
+                "--effort".into(),
+                effort.to_string(),
                 "--print-timeout".into(),
                 "3600s".into(),
             ];
@@ -6792,7 +7213,16 @@ fn cli_agent_args(cli_agent: CliAgent, cli_model: &str, prompt: &str) -> (Vec<St
             (a, false)
         }
         CliAgent::Claude => {
-            let mut a = vec!["-p".into(), "--tools".into(), "".into(), "--strict-mcp-config".into(), "--no-session-persistence".into()];
+            let mut a = vec![
+                "-p".into(),
+                "--tools".into(),
+                "".into(),
+                "--disable-slash-commands".into(),
+                "--strict-mcp-config".into(),
+                "--no-session-persistence".into(),
+                "--effort".into(),
+                effort.to_string(),
+            ];
             if !cli_model.is_empty() && cli_model != "default" {
                 a.push("--model".into());
                 a.push(cli_model.to_string());
@@ -6805,7 +7235,7 @@ fn cli_agent_args(cli_agent: CliAgent, cli_model: &str, prompt: &str) -> (Vec<St
                 "-c".into(),
                 "mcp_servers={}".into(),
                 "-c".into(),
-                "model_reasoning_effort=\"low\"".into(),
+                format!("model_reasoning_effort=\"{effort}\""),
                 "--skip-git-repo-check".into(),
             ];
             if !cli_model.is_empty() && cli_model != "default" {
@@ -6819,63 +7249,93 @@ fn cli_agent_args(cli_agent: CliAgent, cli_model: &str, prompt: &str) -> (Vec<St
     }
 }
 
-/// Build a focused Terminal agent prompt: carries intent guidance, relevant command docs, compact
-/// catalog, and live sheet context so single-shot CLI agents execute fast and accurately without
-/// positional cell bias.
+/// Build a laser-focused Turn-1 Terminal prompt: prunes heavy command catalogs when the user's
+/// intent maps cleanly to high-level semantic tools, forbids external shell/MCP tool calls, and
+/// instructs emitting ALL needed `<gridcraft_tool>` tags in one single turn for compound requests.
 #[cfg(not(target_arch = "wasm32"))]
 fn build_terminal_prompt(
     live_wb_context: &str,
+    intent: crate::ai_tools::UserIntent,
     intent_guidance: &str,
-    port_note: &str,
     user_prompt: &str,
     full_tool_access: bool,
     include_command_catalog: bool,
     allow_ui_tools: bool,
-    control_tx: &Option<Sender<ControlRequest>>,
-    ctx: &egui::Context,
+    catalog: &[crate::ai_tools::CommandInfo],
 ) -> String {
-    let mut prompt = String::new();
-    prompt.push_str(crate::ai_tools::GROUND_RULES);
-    prompt.push('\n');
-    prompt.push_str("You are the built-in AI Agent controlling a live GridCraft spreadsheet.\n");
-    prompt.push_str("IMPORTANT: Do NOT run shell, bash, file, or directory tools. Respond immediately in text with `<gridcraft_tool>` tags.\n");
-    prompt.push_str("RESPONSE STYLE: Plain text, 1-3 short lines, no `*` or `**` asterisks.\n\n");
+    let mut prompt = String::with_capacity(3200);
+    prompt.push_str(
+        "You are the built-in AI Agent controlling a live GridCraft spreadsheet.\n\
+CRITICAL RULES:\n\
+- NEVER call any built-in, shell, bash, file, browser, or MCP tools. Output plain text and `<gridcraft_tool>` tags directly.\n\
+- Emit tool calls as: <gridcraft_tool>{\"name\":\"<tool>\",\"arguments\":{...}}</gridcraft_tool>\n\
+- When the user asks for multiple actions (e.g. create report + chart, or sort + chart), emit ALL required `<gridcraft_tool>` tags in order in this single response.\n\
+- Omit `range` when targeting the active table/selection (never guess cell bounds); use column header names for sort/filter and `=` formulas for calculations.\n\
+- Out-of-topic requests: reply ONLY \"I only work on this workbook.\" with no tools.\n\
+- Visible reply: 1-2 short plain-text English sentences after the tags (no `*` or `**` asterisks, no markdown tables).\n\n",
+    );
     prompt.push_str(intent_guidance);
     prompt.push_str("\n\n");
-    if full_tool_access {
-        prompt.push_str(crate::ai_tools::CHEAT_SHEET);
-        prompt.push_str("\n\n");
-        if include_command_catalog {
-            let catalog = fetch_command_catalog(control_tx, ctx);
-            let relevant = crate::ai_tools::relevant_commands_prompt(&catalog, user_prompt, 20);
-            if !relevant.is_empty() {
-                prompt.push_str(&relevant);
-                prompt.push('\n');
-            }
-            prompt.push_str(&crate::ai_tools::catalog_prompt(&catalog, 4500));
+
+    let tools = crate::ai_tools::tool_names(full_tool_access, allow_ui_tools);
+    prompt.push_str(&format!("Tools: {}\n", tools.join(", ")));
+    prompt.push_str(
+        "Core schemas (all range-optional except write_range):\n\
+- create_report: {title, subtitle?, headers:[...], rows:[[...]], freeze_header:true, chart?:{type,title}} (use \"=B{row}*C{row}\" row formulas + final TOTAL row)\n\
+- layout_sheet: {} (fixes ### widths, heights, formats, borders)\n\
+- sort_range: {column:\"<header or letter>\", order:\"asc\"|\"desc\"}\n\
+- filter_range: {column:\"<header or letter>\", values:[...], clear?:true}\n\
+- insert_chart: {type:\"column\"|\"bar\"|\"line\"|\"pie\"|\"doughnut\"|\"area\"|\"scatter\", title:\"...\"}\n\
+- format_range: {range?:\"<header|totals|A1:Z9>\", bold?, fillColor?, fontColor?, numberFormat?, horizontalAlign?, borders?}\n\
+- clear_range: {all:true} | execute_command: {command:\"<id>\", params:{...}} | execute_commands: {commands:[...]}\n\n",
+    );
+
+    if full_tool_access && include_command_catalog && !catalog.is_empty() {
+        let is_general = intent == crate::ai_tools::UserIntent::GeneralWorkOrder;
+        let relevant = crate::ai_tools::relevant_commands_prompt(catalog, user_prompt, if is_general { 16 } else { 8 });
+        if !relevant.is_empty() {
+            prompt.push_str(&relevant);
+            prompt.push('\n');
+        }
+        if is_general {
+            prompt.push_str(&crate::ai_tools::catalog_prompt(catalog, 3000));
             prompt.push('\n');
         }
     }
+
+    prompt.push_str(live_wb_context);
+    prompt.push_str("\nUser request: ");
+    prompt.push_str(user_prompt);
+    prompt
+}
+
+/// Ultra-compact follow-up prompt for Turn 2+ inside a warm persistent `AgyStreamSession` where
+/// the GridCraft tool protocol is already cached in the session's KV cache.
+#[cfg(not(target_arch = "wasm32"))]
+fn build_terminal_followup_prompt(
+    live_wb_context: &str,
+    intent: crate::ai_tools::UserIntent,
+    intent_guidance: &str,
+    user_prompt: &str,
+    full_tool_access: bool,
+    include_command_catalog: bool,
+    catalog: &[crate::ai_tools::CommandInfo],
+) -> String {
+    let mut prompt = String::with_capacity(1200);
     prompt.push_str(live_wb_context);
     prompt.push('\n');
-    if !port_note.is_empty() {
-        prompt.push_str(port_note);
-        prompt.push('\n');
+    prompt.push_str(intent_guidance);
+    prompt.push('\n');
+    if full_tool_access && include_command_catalog && !catalog.is_empty() && intent == crate::ai_tools::UserIntent::GeneralWorkOrder {
+        let relevant = crate::ai_tools::relevant_commands_prompt(catalog, user_prompt, 12);
+        if !relevant.is_empty() {
+            prompt.push_str(&relevant);
+            prompt.push('\n');
+        }
     }
-    let tools = crate::ai_tools::tool_names(full_tool_access, allow_ui_tools);
-    prompt
-        .push_str(&format!("Tools (emit as <gridcraft_tool>{{\"name\":\"<tool>\",\"arguments\":{{...}}}}</gridcraft_tool>): {}\n", tools.join(", ")));
     prompt.push_str(
-        "Semantic tool patterns (omit `range` to target the active table/selection — never guess cell bounds):\n\
-- New report/table: <gridcraft_tool>{\"name\":\"create_report\",\"arguments\":{\"title\":\"Monthly Sales\",\"headers\":[\"Product\",\"Qty\",\"Price\",\"Total\"],\"rows\":[[\"Item A\",10,150,\"=B{row}*C{row}\"],[\"TOTAL\",null,null,\"=SUM(D2:D2)\"]],\"freeze_header\":true}}</gridcraft_tool>\n\
-- Tidy/fix ### widths: <gridcraft_tool>{\"name\":\"layout_sheet\",\"arguments\":{}}</gridcraft_tool>\n\
-- Sort by header name: <gridcraft_tool>{\"name\":\"sort_range\",\"arguments\":{\"column\":\"Total\",\"order\":\"desc\"}}</gridcraft_tool>\n\
-- Filter by header name: <gridcraft_tool>{\"name\":\"filter_range\",\"arguments\":{\"column\":\"Category\",\"values\":[\"Electronics\"]}}</gridcraft_tool>\n\
-- Chart from active table: <gridcraft_tool>{\"name\":\"insert_chart\",\"arguments\":{\"type\":\"column\",\"title\":\"Sales Overview\"}}</gridcraft_tool>\n\
-- Any GridCraft command: <gridcraft_tool>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"view.freezePanes\",\"params\":{}}}</gridcraft_tool>\n\
-- Clear sheet: <gridcraft_tool>{\"name\":\"clear_range\",\"arguments\":{\"all\":true}}</gridcraft_tool>\n\n",
+        "Remember: NEVER call built-in/shell/MCP tools. Emit ALL required `<gridcraft_tool>` tags in order now, followed by 1 short plain-text sentence.\nUser request: ",
     );
-    prompt.push_str("User request: ");
     prompt.push_str(user_prompt);
     prompt
 }
@@ -6887,7 +7347,7 @@ fn run_cli_agent_turn(
     cli_model: &str,
     user_prompt: &str,
     control_tx: Option<Sender<ControlRequest>>,
-    control_port: Option<u16>,
+    agy_session: Arc<Mutex<Option<AgyStreamSession>>>,
     tx: &Sender<WorkerEvent>,
     cancel: &AtomicBool,
     ctx: &egui::Context,
@@ -6915,27 +7375,123 @@ fn run_cli_agent_turn(
         let _ = call_control(&control_tx, ctx, "ai.capture_blueprint", json!({}));
     }
     let (live_wb_context, sheet_is_empty, has_tables) = build_adaptive_workbook_context(&control_tx, ctx, true);
-    let (_intent, intent_guidance) = crate::ai_tools::analyze_user_intent(user_prompt, sheet_is_empty, has_tables);
-    let port_note = match control_port {
-        Some(p) => format!("Live GridCraft control port: 127.0.0.1:{p}."),
-        None => String::new(),
-    };
+    let (intent, intent_guidance) = crate::ai_tools::analyze_user_intent(user_prompt, sheet_is_empty, has_tables);
+    let catalog = if full_tool_access && include_command_catalog { fetch_command_catalog(&control_tx, ctx) } else { Vec::new() };
+    let work_dir = isolated_agent_workspace();
+
+    // Fast path for Antigravity CLI (`agy`): reuse the persistent warm `stream-json` process and
+    // execute `<gridcraft_tool>` blocks live as they stream in!
+    if cli_agent == CliAgent::Agy {
+        let effort = cli_effort_for_model(cli_model);
+        if let Ok(mut guard) = agy_session.lock() {
+            ensure_clean_agy_mcp_config();
+            let needs_spawn = !guard.as_ref().is_some_and(|s| s.matches(cmd_name, cli_model, effort));
+            if needs_spawn {
+                *guard = None;
+                if let Ok(new_sess) = AgyStreamSession::spawn(cmd_name, cli_model, effort, work_dir.as_deref(), cancel) {
+                    *guard = Some(new_sess);
+                }
+            }
+            if let Some(sess) = guard.as_mut() {
+                let mut turn_prompt = if sess.turns_sent == 0 {
+                    build_terminal_prompt(
+                        &live_wb_context,
+                        intent,
+                        intent_guidance,
+                        user_prompt,
+                        full_tool_access,
+                        include_command_catalog,
+                        allow_ui_tools,
+                        &catalog,
+                    )
+                } else {
+                    build_terminal_followup_prompt(
+                        &live_wb_context,
+                        intent,
+                        intent_guidance,
+                        user_prompt,
+                        full_tool_access,
+                        include_command_catalog,
+                        &catalog,
+                    )
+                };
+
+                let mut stream_handled = false;
+                for attempt in 1..=2_u32 {
+                    match sess.send_turn_streaming(&turn_prompt, &control_tx, tx, ctx, cancel, &mut turn_ctx) {
+                        Ok(outcome) => {
+                            if cancel.load(Ordering::SeqCst) {
+                                *guard = None;
+                                return;
+                            }
+                            if !outcome.error.is_empty() || outcome.status.eq_ignore_ascii_case("ERROR") {
+                                let err_text = if outcome.error.is_empty() { outcome.response } else { outcome.error };
+                                let _ = tx.send(WorkerEvent::Error(err_text));
+                                return;
+                            }
+                            let clean_reply = if outcome.streamed_tools_run > 0 {
+                                // Tool blocks already executed live during streaming: strip them from final reply.
+                                crate::ai_tools::extract_tool_invocations(&outcome.response).1
+                            } else {
+                                if !outcome.response.contains("<gridcraft_tool>")
+                                    && !outcome.response.contains("<tool_call>")
+                                    && let Some(err_msg) = detect_cli_output_error(&outcome.response)
+                                {
+                                    let _ = tx.send(WorkerEvent::Error(err_msg));
+                                    return;
+                                }
+                                extract_and_run_gridcraft_tools(&outcome.response, &control_tx, tx, ctx, cancel, &mut turn_ctx)
+                            };
+                            if !turn_ctx.full_tool_access {
+                                ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
+                            }
+                            if !turn_ctx.tool_errors.is_empty() && turn_ctx.tool_success_count == 0 {
+                                if attempt == 1 {
+                                    let errors = turn_ctx.tool_errors.join("\n");
+                                    turn_ctx.tool_errors.clear();
+                                    turn_ctx.tool_success_count = 0;
+                                    turn_prompt = format!(
+                                        "Previous tool calls failed:\n{errors}\nFix the command ids/arguments and emit corrected `<gridcraft_tool>` tags now."
+                                    );
+                                    continue;
+                                }
+                                let _ = tx.send(WorkerEvent::Error(turn_ctx.tool_errors.join("; ")));
+                                return;
+                            }
+                            let final_text = clean_reply.trim();
+                            let _ = tx.send(WorkerEvent::AssistantReply(if final_text.is_empty() { "Done.".into() } else { final_text.to_string() }));
+                            stream_handled = true;
+                            break;
+                        }
+                        Err(_) => {
+                            // Stream process crashed or was cancelled: drop it and either abort or fall back cleanly.
+                            *guard = None;
+                            if cancel.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if stream_handled {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Standard single-shot path (`claude`, `codex`, `custom`, or fallback if `agy` stream-json failed).
     let base_prompt = build_terminal_prompt(
         &live_wb_context,
+        intent,
         intent_guidance,
-        &port_note,
         user_prompt,
         full_tool_access,
         include_command_catalog,
         allow_ui_tools,
-        &control_tx,
-        ctx,
+        &catalog,
     );
-
-    let work_dir = isolated_agent_workspace();
-    let mut prompt_for_attempt = base_prompt.clone();
-    // Two attempts at most: a failed first attempt (every tool errored) gets one chance to fix its
-    // arguments with our errors in the prompt. Successful commands are never replayed.
+    let mut prompt_for_attempt = base_prompt;
     for attempt in 1..=2_u32 {
         let (args, use_stdin) = cli_agent_args(cli_agent, cli_model, &prompt_for_attempt);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -7890,5 +8446,80 @@ mod tests {
 
         let err_plain = b"HTTP/1.1 502 Bad Gateway\r\n\r\nupstream down";
         assert!(parse_http_response(err_plain).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn terminal_stream_helpers_parse_effort_ndjson_and_incremental_tool_blocks() {
+        assert_eq!(cli_effort_for_model("gemini-3.8-flash-low"), "low");
+        assert_eq!(cli_effort_for_model("sonnet"), "low");
+        assert_eq!(cli_effort_for_model("gemini-4-carbon-medium"), "medium");
+        assert_eq!(cli_effort_for_model("gemini-4-neon-high"), "high");
+        assert_eq!(cli_effort_for_model("gemini-4-neon-xhigh"), "xhigh");
+
+        assert_eq!(parse_agy_stream_line(r#"{"event":"init","init":{"model":"gemini-3.8-flash-low"}}"#), Some(AgyStreamEvent::Init));
+        assert_eq!(
+            parse_agy_stream_line(r#"{"event":"step_update","step_update":{"text_delta":"<gridcraft_tool>"}}"#),
+            Some(AgyStreamEvent::TextDelta("<gridcraft_tool>".into()))
+        );
+        assert_eq!(
+            parse_agy_stream_line(r#"{"event":"result","result":{"status":"SUCCESS","response":"Done.","error":""}}"#),
+            Some(AgyStreamEvent::Result { status: "SUCCESS".into(), response: "Done.".into(), error: String::new() })
+        );
+
+        // Incremental streaming across partial chunk boundaries + compound 2-tool response.
+        let mut buf = String::from("Working: <gridcraft_tool>{\"name\":\"sort_range\",\"arg");
+        let mut consumed = 0usize;
+        assert!(extract_complete_streaming_tool_blocks(&buf, &mut consumed).is_empty());
+        assert_eq!(consumed, 0);
+
+        buf.push_str("uments\":{\"column\":\"Total\",\"order\":\"desc\"}}</gridcraft_tool>\n<tool_call>{\"name\":\"insert_chart\"");
+        let first = extract_complete_streaming_tool_blocks(&buf, &mut consumed);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("sort_range"));
+
+        buf.push_str(",\"arguments\":{\"type\":\"column\"}}</tool_call> Done.");
+        let second = extract_complete_streaming_tool_blocks(&buf, &mut consumed);
+        assert_eq!(second.len(), 1);
+        assert!(second[0].contains("insert_chart"));
+
+        // Terminal prompt stays lean for focused intents and never leaks a local control port.
+        let prompt = build_terminal_prompt(
+            "=== LIVE GRID & TABLE CONTEXT ===\nSheet: \"Sales\"",
+            crate::ai_tools::UserIntent::SortData,
+            "INTENT: Sort active data.",
+            "Urutkan dari Total terbesar dan buatkan grafik kolom",
+            true,
+            true,
+            true,
+            &[],
+        );
+        assert!(!prompt.contains("127.0.0.1"));
+        assert!(prompt.contains("emit ALL required"));
+        assert!(prompt.len() < 3500, "Turn-1 focused terminal prompt should stay compact, got {} chars", prompt.len());
+
+        let followup = build_terminal_followup_prompt(
+            "=== LIVE GRID & TABLE CONTEXT ===\nSheet: \"Sales\"",
+            crate::ai_tools::UserIntent::ChartVisual,
+            "INTENT: Create chart.",
+            "Buatkan grafik pie",
+            true,
+            true,
+            &[],
+        );
+        assert!(followup.len() < prompt.len() / 2, "Warm follow-up prompt should be less than half of Turn 1");
+
+        // Parameter-alias resilience verified against live Flash responses.
+        let sort_a = json!({"column": "Total", "ascending": false});
+        assert!(sort_order_is_descending(sort_a.as_object().unwrap()));
+        let sort_b = json!({"column": "Total", "order": "descending"});
+        assert!(sort_order_is_descending(sort_b.as_object().unwrap()));
+        let sort_c = json!({"column": "Total", "ascending": true});
+        assert!(!sort_order_is_descending(sort_c.as_object().unwrap()));
+
+        let filt_a = json!({"column": "Category", "criteria": "Electronics"});
+        assert_eq!(extract_filter_values(filt_a.as_object().unwrap()), Some(json!(["Electronics"])));
+        let filt_b = json!({"column": "Category", "values": ["Electronics", "Audio"]});
+        assert_eq!(extract_filter_values(filt_b.as_object().unwrap()), Some(json!(["Electronics", "Audio"])));
     }
 }

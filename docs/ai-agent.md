@@ -6,7 +6,7 @@ Agent). It has three backends, and each is configured in its own tab:
 | Tab | Backend | How it connects |
 |---|---|---|
 | API | OpenRouter, AgentRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq, or a custom OpenAI-compatible endpoint | Enter an API key, pick a model (dropdown or optional custom id), then Connect. |
-| Terminal | `agy`, `claude`, `codex`, or a custom CLI | Instant binary verification on Connect (`Test` runs an optional live quota check). Runs the CLI once per turn and parses `<gridcraft_tool>` or `<tool_call>` blocks. |
+| Terminal | `agy`, `claude`, `codex`, or a custom CLI | Instant `<5 ms` PATH check on Connect (`Test` runs an optional live quota check). `agy` runs as a persistent warm `--input-format stream-json --output-format stream-json` process pre-warmed on Connect, executing `<gridcraft_tool>` blocks live as they stream in and reusing prompt cache on follow-up turns. |
 | Local | A local Ollama server (`http://127.0.0.1:11434` by default) | Talks over an in-process pure-Rust HTTP/1.1 client (no subprocess or temp files) with auto-detected local models and SLM fast mode. |
 
 Switching tabs never disconnects a running backend. The pane uses a **minimalist collapsible
