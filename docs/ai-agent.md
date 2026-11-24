@@ -5,83 +5,81 @@ Agent). It has three backends, and each is configured in its own tab:
 
 | Tab | Backend | How it connects |
 |---|---|---|
-| LLM API Key | OpenRouter, AgentRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq, or a custom OpenAI-compatible endpoint | Enter an API key, pick a model (dropdown or typed by hand), then Connect. |
-| Terminal Agent | `agy`, `claude`, `codex`, or a custom CLI | The agent runs the CLI once per turn and reads `<gridcraft_tool>` tags from its reply. |
-| Local (Ollama) | A local Ollama server (`http://127.0.0.1:11434` by default) | Uses Ollama's OpenAI-compatible endpoint, with the same tool set as the API tab. |
+| API | OpenRouter, AgentRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq, or a custom OpenAI-compatible endpoint | Enter an API key, pick a model (dropdown or optional custom id), then Connect. |
+| Terminal | `agy`, `claude`, `codex`, or a custom CLI | Instant binary verification on Connect (`Test` runs an optional live quota check). Runs the CLI once per turn and parses `<gridcraft_tool>` or `<tool_call>` blocks. |
+| Local | A local Ollama server (`http://127.0.0.1:11434` by default) | Talks over an in-process pure-Rust HTTP/1.1 client (no subprocess or temp files) with auto-detected local models and SLM fast mode. |
 
-Switching tabs never disconnects a running backend. The pane stays deliberately short for
-non-technical users: the backend tabs and their connection form, the connection status, and one
-**History** subsection that lists what the agent was asked and what it did. There is no separate
-chat/MCP panel and no access-control card to configure.
+Switching tabs never disconnects a running backend. The pane uses a **minimalist collapsible
+layout**: once connected, setup collapses into a single compact status bar (`Backend · model`, plus
+**Setup** and **Clear** actions) so the conversation and pinned bottom input box take almost the
+entire height. The pane width stays compact by default (336 px, bounded to at most 38% of the window)
+and never expands when model names are long.
 
 ## Role and ground rules
 
-Every backend gets the same compact **ground rules** at the top of its prompt; the agent decides the
-intent of each message first:
+Every backend gets compact **ground rules** plus a **bilingual intent classifier** (English and
+Indonesian) that identifies whether the request is a new report/table, layout repair, sort, filter,
+chart, workbook question, sheet clear, or out-of-topic prompt:
 
 - **Work order** (create, edit, format, sort, filter, delete, chart, pivot, export…) → perform it with
   tools on the live workbook and report what it did in a few short lines.
-- **Question about the workbook** ("how many rows?", "best seller?", "total?") → inspect or compute it
-  with tools and answer briefly from the tool results (writing the result into cells when useful).
+- **Question about the workbook** ("how many rows?", "best seller?", "total?") → answer directly from
+  the live sheet digest or compute with tools (`read_range` / `evaluate_formula`).
 - **Question about GridCraft or spreadsheets** ("how do I freeze panes?") → a 1–3 line answer plus an
   offer to do it; no tutorials.
 - **Out-of-topic question** (news, general knowledge, coding help, chit-chat) → declined in one line
   ("I only work on this workbook.") and nothing is run.
-- **Empty workbook + a request to make a report/list/data** → the agent creates the data itself: a
-  title, a header row, at least ten plausible rows (unique products/categories, quantities, unit
-  prices, dates), formulas, a totals row, number formats, a table style and a chart when asked.
-  "Never invent data" only forbids misreporting existing data, not generating what the user asked for.
+- **Empty workbook + a request to make a report/list/data** → builds the report in a single
+  `create_report` call with title, header row, realistic rows, `=` formulas, totals row, number
+  formats, widths, and borders.
 
-The agent reads before writing, prefers one focused call or a small `execute_commands` batch, verifies
-structural changes, and asks at most one short clarifying question when the intent cannot be
-determined. Visible replies are always in **English**, whatever language the user writes in.
+## Fast SLM & tool-calling architecture
 
-The prompt is deliberately light: the ground rules and the system prompt are compact, the command
-catalog is capped (12,000 characters for cloud/terminal agents, 5,000 for local Ollama), and local
-models get the catalog plus a short "take one step at a time" note instead of the full guide and
-recipe sheet. This keeps small local models focused on the task instead of drowning in prompt text.
+To keep Small Language Models (such as Qwen 1.5B–14B, Llama 3.2, Phi, Gemma), Terminal CLIs, and
+Cloud APIs fast and accurate:
 
-The prompt is deliberately light: the ground rules and the system prompt are compact, the command
-catalog is capped (12,000 characters for cloud/terminal agents, 5,000 for local Ollama), and local
-models get the catalog plus a short "take one step at a time" note instead of the full guide and
-recipe sheet. This keeps small local models focused on the task instead of drowning in prompt text.
+- **Compact SLM mode**: local Ollama models and small models automatically receive a compact 11-tool
+  schema (~3x smaller prefill than the full 24-tool schema), a compact sheet digest, and only the
+  command catalog entries relevant to the user's prompt.
+- **Range-optional, header-driven tools**: `format_range`, `create_table`, `insert_chart`,
+  `sort_range`, `filter_range`, and `layout_sheet` automatically bind to the active table or
+  selection when `range` is omitted, and `sort_range` / `filter_range` accept column header names
+  (e.g. `"Total"`, `"Price"`) instead of forcing models to guess coordinates.
+- **Resilient SLM parser**: strips `<think>...</think>` blocks (Qwen3 / DeepSeek-R1), accepts both
+  `<gridcraft_tool>` and Qwen `<tool_call>` tags or fenced JSON, repairs trailing commas, normalizes
+  key aliases (`parameters`/`params`/`args`), and routes direct GridCraft command IDs (e.g.
+  `view.freezePanes`) to `execute_command`.
+- **Single-frame batched execution & single-step Undo**: `create_report`, `layout_sheet`,
+  `format_range`, and `execute_commands` flush their engine commands in one UI frame wrapped in a
+  single session Undo group (`Ctrl+Z` reverts the entire AI action at once).
+- **Zero-subprocess local HTTP**: `http://` endpoints (Ollama, LM Studio, llama.cpp, vLLM) run over
+  an in-process `TcpStream` HTTP/1.1 client with 80 ms cancel polling; `https://` requests stream
+  JSON via stdin (`curl --data-binary @-`) with no temporary files written to disk.
 
 ## Per-file sessions
 
-Every workbook document has its **own AI chat session**: History and the input draft are keyed by the
-document, so creating a new file or opening another file starts with an empty History, and switching
-back to an earlier file restores that file's conversation. The live workbook context (sheets, cells,
-formulas, selection) is rebuilt from the active document on every turn anyway, so the agent never
-carries another file's data as context.
+Every workbook document has its **own AI chat session**: conversation history and input draft are
+keyed by document, so creating or opening another file starts fresh, and switching back restores that
+file's conversation. The live workbook context (sheets, cells, formulas, selection) is rebuilt from
+the active document on every turn.
 
 Switching files while a turn is running stops that turn and parks its history with the file it
-started on (the file gets a short "Task stopped because the active file changed." note); the new
-file's session never receives another file's messages. Closing a document forgets its session.
-
-Backend configuration — provider, API key, CLI agent/model, Ollama URL and connection status — stays
-global and is configured once, not per file. Only the conversation/context is per file; if you need
-per-file backends as well, that would be a separate change.
+started on; closing a document forgets its session. Backend configuration stays global.
 
 ## Voice input
 
-A microphone button sits between the chat input and **Send**, and a **Mic** selector below the box
-chooses which recording device to use (with **Refresh** to re-scan the devices). Press the mic, speak
-one utterance, then press it again; the local speech model transcribes the recording and writes the
-text into the input box. **Nothing is sent automatically** — review or edit the text and press
-**Send**/Enter yourself. A second voice recording appends to whatever is already typed.
+A microphone icon sits next to **Send** at the bottom of the pane. Click to record one utterance and
+click again to stop; **right-click** the microphone button to pick a recording device or refresh the
+device list. The local speech model transcribes into the input box without auto-sending, so you can
+review or edit before pressing Enter.
 
 Transcription uses the local, lightweight **multilingual Whisper** model (`tiny`, run through
 `faster-whisper` on the CPU): it works offline, detects the spoken language automatically (English,
 Indonesian and many others) and audio never leaves the machine. The first use downloads the model
-(~75 MB) once; a recording is transcribed in about a second on a laptop CPU. Set
-`GRIDCRAFT_WHISPER_MODEL` (e.g. `base` or `small`) for a larger, more accurate model.
+(~75 MB) once; set `GRIDCRAFT_WHISPER_MODEL` (e.g. `base` or `small`) for a larger model.
 
 Requirements on the desktop: Python on `PATH` with `faster-whisper` installed
-(`pip install faster-whisper`). If Python or the package is missing, the pane shows a one-line error
-with the exact command; microphone failures (unplugged device, wrong input) are reported there too.
-Voice input is desktop-only (not in the web build).
-
-## Creating data from an empty sheet
+(`pip install faster-whisper`). Voice input is desktop-only (not in the web build).
 
 ## Creating data from an empty sheet
 

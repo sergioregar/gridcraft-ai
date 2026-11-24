@@ -722,6 +722,7 @@ pub(crate) fn tool_names(full_access: bool, allow_ui: bool) -> Vec<&'static str>
             "list_functions",
             "select",
             "sort_range",
+            "filter_range",
             "create_report",
             "layout_sheet",
             "undo",
@@ -812,11 +813,11 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "format_range",
-                "description": "Common formatting in one call: bold, italic, underline, fontName, fontSize, fontColor ('#RRGGBB'), fillColor ('#RRGGBB'), numberFormat ('Currency', '#,##0.00', '0%'), horizontalAlign ('left'|'center'|'right'), wrapText. For borders, protection or advanced style use execute_command home.formatCells {range,style:{...}} or home.borders.",
+                "description": "Common formatting in one call: bold, italic, underline, fontName, fontSize, fontColor ('#RRGGBB'), fillColor ('#RRGGBB'), numberFormat ('Currency', '#,##0', '0%'), horizontalAlign ('left'|'center'|'right'), wrapText, borders ('all'|'outside'|'bottom'|'topBottom'|'topThickBottom'|'topDoubleBottom'|'none'). Omit `range` to target the active table/selection, or pass 'header' / 'totals' / 'table' / A1 range.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "range": {"type": "string"},
+                        "range": {"type": "string", "description": "Optional A1 range, or 'header' | 'totals' | 'table' (default: active selection or table)"},
                         "bold": {"type": "boolean"},
                         "italic": {"type": "boolean"},
                         "underline": {"type": "boolean"},
@@ -826,9 +827,9 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
                         "fillColor": {"type": "string"},
                         "numberFormat": {"type": "string"},
                         "horizontalAlign": {"type": "string", "enum": ["left", "center", "right", "justify"]},
-                        "wrapText": {"type": "boolean"}
-                    },
-                    "required": ["range"]
+                        "wrapText": {"type": "boolean"},
+                        "borders": {"type": "string"}
+                    }
                 }
             }
         }),
@@ -836,16 +837,15 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "create_table",
-                "description": "Format a range as a styled table with headers and filter buttons.",
+                "description": "Format a data block as a styled Excel table with headers and filter dropdowns. Omit `range` to convert the active table/used range automatically.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "range": {"type": "string"},
+                        "range": {"type": "string", "description": "Optional A1 range (omit to auto-detect active data block)"},
                         "name": {"type": "string"},
                         "style": {"type": "string"},
                         "header": {"type": "boolean"}
-                    },
-                    "required": ["range"]
+                    }
                 }
             }
         }),
@@ -853,19 +853,19 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "insert_chart",
-                "description": "Insert a chart from a range. Types: column, bar, line, pie, doughnut, area, scatter, bubble, radar, combo, histogram, waterfall, funnel, treemap, sunburst, boxWhisker, stock. Range may be multi-area ('B4:B10,G4:G10'). For full control use execute_command insert.chart.",
+                "description": "Insert a chart from the active table or an A1 range. Omit `range` to bind automatically to the active table's category and numeric columns. Types: column, bar, line, pie, doughnut, area, scatter, bubble, radar, combo, histogram, waterfall, funnel, treemap, sunburst, boxWhisker, stock.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "range": {"type": "string", "description": "Source data range including headers (e.g. 'B4:F10' or 'B4:B10,G4:G10')"},
+                        "range": {"type": "string", "description": "Optional source A1 range; omit to auto-bind the active table"},
                         "type": {"type": "string", "description": "Chart type: column, bar, line, pie, doughnut, area, scatter, bubble, radar, combo, histogram, waterfall, funnel, treemap, sunburst, boxWhisker, stock"},
                         "subtype": {"type": "string", "description": "Optional subtype: clustered, stacked, stacked100, markers"},
                         "title": {"type": "string", "description": "Descriptive chart title"},
-                        "at": {"type": "string", "description": "Top-left anchor cell (e.g. 'K2')"},
+                        "at": {"type": "string", "description": "Optional top-left anchor cell"},
                         "width": {"type": "number"},
                         "height": {"type": "number"}
                     },
-                    "required": ["range", "type"]
+                    "required": ["type"]
                 }
             }
         }),
@@ -1015,15 +1015,32 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "sort_range",
-                "description": "Sort a range: {range,column:'B',order:'asc'|'desc'} or {range,keys:[{column:'B',order:'desc'}]} (multiple keys).",
+                "description": "Sort a table or range by column header name or letter: {column:'Total',order:'desc'} or {keys:[{column:'B',order:'desc'}]}. Omit `range` to sort the active table.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "range": {"type": "string"},
-                        "column": {"type": "string"},
+                        "range": {"type": "string", "description": "Optional A1 range; omit to sort the active table"},
+                        "column": {"type": "string", "description": "Column header name (e.g. 'Total', 'Price') or column letter ('C')"},
                         "order": {"type": "string", "enum": ["asc", "desc"]},
                         "keys": {"type": "array", "items": {"type": "object"}},
                         "header": {"type": "boolean"}
+                    }
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "filter_range",
+                "description": "Filter the active table or range by column header name or letter: pass `values` (allowed strings), `clear:true` (show all), or `top` (top N).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "range": {"type": "string", "description": "Optional A1 range; omit for active table"},
+                        "column": {"type": "string", "description": "Column header name or letter"},
+                        "values": {"type": "array", "items": {"type": "string"}, "description": "Exact values to keep visible"},
+                        "top": {"type": "integer", "description": "Show top N items"},
+                        "clear": {"type": "boolean", "description": "True to clear filter"}
                     }
                 }
             }
@@ -1208,6 +1225,921 @@ pub(crate) fn truncate_tool_output(text: &str, max_chars: usize) -> String {
     }
     let kept: String = text.chars().take(max_chars).collect();
     format!("{kept}… (truncated; read a smaller range if you need the rest)")
+}
+
+/// Detect whether the target model is a Small Language Model (SLM) or local runtime where compact
+/// schemas and pruned prompts dramatically speed up prefill and improve tool accuracy.
+pub(crate) fn is_slm_model(is_local: bool, model_id: &str) -> bool {
+    if is_local {
+        return true;
+    }
+    let low = model_id.trim().to_ascii_lowercase();
+    // Large cloud models (32B+) should keep the full tool schema even if their family name matches.
+    let large_markers = ["32b", "70b", "72b", "110b", "235b", "405b", "671b"];
+    if large_markers.iter().any(|m| low.contains(m)) {
+        return false;
+    }
+    let slm_markers = [
+        "0.5b",
+        "0.6b",
+        "1b",
+        "1.5b",
+        "1.7b",
+        "2b",
+        "3b",
+        "4b",
+        "7b",
+        "8b",
+        "9b",
+        "14b",
+        "mini",
+        "nano",
+        "tiny",
+        "flash-lite",
+        "qwen2.5",
+        "qwen3",
+        "llama3.2",
+        "llama-3.1-8b",
+        "phi-3",
+        "phi-4",
+        "gemma",
+        "mistral-7b",
+        "smollm",
+    ];
+    slm_markers.iter().any(|m| low.contains(m))
+}
+
+/// Ultra-compact native function-calling schema for SLMs & local Ollama (~4x fewer prefill tokens
+/// than the 24-tool full schema, zero overlapping tools, and range-optional arguments to avoid
+/// positional cell bias). `execute_mcp_tool` still accepts every full-schema tool name if called.
+pub(crate) fn openai_tools_slm() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "create_report",
+                "description": "Create a complete report/table from scratch in ONE call (title, headers, rows with =formulas, TOTAL row, auto-widths, borders).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "subtitle": {"type": "string"},
+                        "headers": {"type": "array", "items": {"type": "string"}},
+                        "rows": {"type": "array", "items": {"type": "array", "items": {"type": ["string", "number", "null"]}}},
+                        "chart": {"type": "object"}
+                    },
+                    "required": ["headers", "rows"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "layout_sheet",
+                "description": "Auto-fit column widths (fix ###), row heights, alignment, number formats, and clean borders on existing data. Omit `range` for used range.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"range": {"type": "string"}}
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "write_range",
+                "description": "Write a 2-D array of values or =formulas starting at `range` (e.g. 'A1').",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "range": {"type": "string"},
+                        "values": {"type": "array", "items": {"type": "array", "items": {"type": ["string", "number", "boolean", "null"]}}}
+                    },
+                    "required": ["range", "values"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_range",
+                "description": "Read sheet values (omit `range` to read used range).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "range": {"type": "string"},
+                        "formulas": {"type": "boolean"}
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "format_range",
+                "description": "Format cells (omit `range` for active table/selection, or pass 'header' / 'totals' / A1 range).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "range": {"type": "string"},
+                        "bold": {"type": "boolean"},
+                        "italic": {"type": "boolean"},
+                        "fontColor": {"type": "string"},
+                        "fillColor": {"type": "string"},
+                        "numberFormat": {"type": "string"},
+                        "horizontalAlign": {"type": "string", "enum": ["left", "center", "right"]},
+                        "borders": {"type": "string"}
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "create_table",
+                "description": "Convert data into an official Excel table with filter buttons (omit `range` for active table).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "range": {"type": "string"},
+                        "style": {"type": "string"}
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "insert_chart",
+                "description": "Insert a chart (column, bar, line, pie, doughnut, area, scatter). Omit `range` to auto-bind the active table.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"type": "string", "enum": ["column", "bar", "line", "pie", "doughnut", "area", "scatter"]},
+                        "title": {"type": "string"},
+                        "range": {"type": "string"},
+                        "at": {"type": "string"}
+                    },
+                    "required": ["type"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "sort_range",
+                "description": "Sort active table by column header name or letter (`asc` or `desc`). Omit `range` for active table.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "column": {"type": "string"},
+                        "order": {"type": "string", "enum": ["asc", "desc"]},
+                        "range": {"type": "string"}
+                    },
+                    "required": ["column"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "filter_range",
+                "description": "Filter active table by column header name or letter (`values` array, or `clear:true`).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "column": {"type": "string"},
+                        "values": {"type": "array", "items": {"type": "string"}},
+                        "clear": {"type": "boolean"}
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "clear_range",
+                "description": "Clear cells or wipe the whole active sheet (`all: true`).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "range": {"type": "string"},
+                        "all": {"type": "boolean"}
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "execute_command",
+                "description": "Run any GridCraft command id (e.g. 'view.freezePanes', 'data.removeDuplicates', 'edit.undo', 'file.exportPdf') with `params`.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "params": {"type": "object"}
+                    },
+                    "required": ["command"]
+                }
+            }
+        }
+    ])
+}
+
+/// High-level user intent categories (supports English and Indonesian prompts without cell bias).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UserIntent {
+    OutOfTopic,
+    BuildReportOrData,
+    TidyLayout,
+    SortData,
+    FilterData,
+    ChartVisual,
+    ClearSheet,
+    QuestionAboutWorkbook,
+    GeneralWorkOrder,
+}
+
+/// Classify the user's message and return `(UserIntent, concise guidance line)` so both SLMs and
+/// frontier LLMs understand the exact action expected without guessing coordinates.
+pub(crate) fn analyze_user_intent(prompt: &str, sheet_is_empty: bool, has_tables: bool) -> (UserIntent, &'static str) {
+    let low = prompt.trim().to_ascii_lowercase();
+    let has_any = |words: &[&str]| words.iter().any(|w| low.contains(w));
+
+    let spreadsheet_signal = has_any(&[
+        "sheet",
+        "cell",
+        "sel",
+        "row",
+        "baris",
+        "col",
+        "kolom",
+        "table",
+        "tabel",
+        "report",
+        "laporan",
+        "chart",
+        "grafik",
+        "diagram",
+        "visual",
+        "formula",
+        "rumus",
+        "sum",
+        "total",
+        "average",
+        "rata",
+        "sort",
+        "urut",
+        "filter",
+        "saring",
+        "format",
+        "bold",
+        "tebal",
+        "color",
+        "warna",
+        "border",
+        "garis",
+        "merge",
+        "gabung",
+        "freeze",
+        "beku",
+        "kunci",
+        "clear",
+        "hapus",
+        "bersih",
+        "reset",
+        "delete",
+        "pivot",
+        "budget",
+        "anggaran",
+        "sales",
+        "penjualan",
+        "data",
+        "daftar",
+        "list",
+        "inventory",
+        "stok",
+        "jadwal",
+        "schedule",
+        "keuangan",
+        "financial",
+        "income",
+        "laba",
+        "rugi",
+        "expense",
+        "pengeluaran",
+        "harga",
+        "price",
+        "qty",
+        "jumlah",
+        "diskon",
+        "discount",
+        "pajak",
+        "tax",
+        "persen",
+        "%",
+        "###",
+        "rapikan",
+        "rapi",
+        "tidy",
+        "layout",
+        "width",
+        "lebar",
+        "undo",
+        "redo",
+        "pdf",
+        "export",
+        "csv",
+        "workbook",
+        "excel",
+        "gridcraft",
+    ]);
+
+    let oot_signal = has_any(&[
+        "presiden",
+        "president",
+        "ibukota",
+        "capital of",
+        "resep",
+        "recipe",
+        "nasi goreng",
+        "cuaca",
+        "weather",
+        "puisi",
+        "poem",
+        "cerita",
+        "story",
+        "joke",
+        "lelucon",
+        "who invented",
+        "siapa penemu",
+        "write python script",
+        "web scraping",
+        "berita",
+        "news",
+    ]);
+    if oot_signal && !spreadsheet_signal {
+        return (UserIntent::OutOfTopic, "INTENT: Out-of-topic request. Reply ONLY with: \"I only work on this workbook.\" and call NO tools.");
+    }
+
+    if has_any(&["hapus semua", "bersihkan semua", "kosongkan sheet", "clear all", "delete all", "wipe sheet", "reset sheet"]) {
+        return (UserIntent::ClearSheet, "INTENT: Clear sheet. Call `clear_range` with `{\"all\": true}`.");
+    }
+
+    if has_any(&["rapikan", "berantakan", "###", "terpotong", "kepotong", "autofit", "tidy", "cramped", "clean layout", "fix width", "lebar kolom"])
+        && !sheet_is_empty
+    {
+        return (
+            UserIntent::TidyLayout,
+            "INTENT: Tidy/repair layout. Call `layout_sheet` with `{}` (no hardcoded range needed; it auto-detects the used range).",
+        );
+    }
+
+    let build_words = has_any(&[
+        "buat",
+        "buatkan",
+        "bikin",
+        "bikinkan",
+        "generate",
+        "create",
+        "make",
+        "build",
+        "susun",
+        "contoh data",
+        "sample data",
+        "laporan",
+        "report",
+        "statement",
+        "daftar",
+        "anggaran",
+        "budget",
+    ]);
+    if sheet_is_empty && (build_words || has_any(&["tabel", "table", "penjualan", "sales", "keuangan", "inventory", "stok", "pengeluaran"])) {
+        return (
+            UserIntent::BuildReportOrData,
+            "INTENT: Empty sheet — build complete report/table in ONE call via `create_report` {title, headers, rows, freeze_header:true}. Include 8-12 realistic rows, `=` formulas (e.g. \"=B{row}*C{row}\"), and a final TOTAL row with \"=SUM(...)\". Add `chart` only if requested.",
+        );
+    }
+
+    if has_any(&["urutkan", "urut", "sort", "terbesar", "terkecil", "tertinggi", "terendah", "termahal", "termurah", "highest", "lowest", "ranking"])
+        && !sheet_is_empty
+    {
+        return (
+            UserIntent::SortData,
+            "INTENT: Sort active data. Call `sort_range` with `column` (exact column header name or letter) and `order` ('desc' for largest/highest, 'asc' for smallest/lowest); omit `range` to sort the active table.",
+        );
+    }
+
+    if has_any(&["saring", "filter", "tampilkan hanya", "show only"]) && !sheet_is_empty {
+        return (
+            UserIntent::FilterData,
+            "INTENT: Filter active data. Call `filter_range` with `column` (header name or letter) and `values` (or `clear: true`); omit `range`.",
+        );
+    }
+
+    if has_any(&["grafik", "diagram", "chart", "visual", "visualisasi", "pie", "doughnut", "bar chart", "column chart", "line chart"]) && has_tables {
+        return (
+            UserIntent::ChartVisual,
+            "INTENT: Create chart from existing data. Call `insert_chart` with `type` and `title`; omit `range` so it binds cleanly to the active table without guessing coordinates.",
+        );
+    }
+
+    let question_start = low.starts_with("berapa")
+        || low.starts_with("apa ")
+        || low.starts_with("siapa")
+        || low.starts_with("mana ")
+        || low.starts_with("how many")
+        || low.starts_with("what ")
+        || low.starts_with("which ")
+        || low.ends_with('?');
+    if question_start && !build_words {
+        return (
+            UserIntent::QuestionAboutWorkbook,
+            "INTENT: Question about the workbook. Answer directly and concisely from the LIVE GRID & TABLE CONTEXT if the answer is already visible there; otherwise call `read_range` `{}` or `evaluate_formula`.",
+        );
+    }
+
+    (
+        UserIntent::GeneralWorkOrder,
+        "INTENT: Workbook operation. Prefer one focused tool call; omit `range` when targeting the active table/selection to avoid coordinate guessing; use `=` formulas for calculations.",
+    )
+}
+
+/// Return a compact list of commands (with parameter docs!) matching bilingual keywords in
+/// `user_prompt`, keeping SLM and Terminal prompts fast and laser-focused.
+pub(crate) fn relevant_commands_prompt(catalog: &[CommandInfo], user_prompt: &str, limit: usize) -> String {
+    if catalog.is_empty() || limit == 0 {
+        return String::new();
+    }
+    let low = user_prompt.to_ascii_lowercase();
+    let mut terms: Vec<&str> = Vec::new();
+    let mappings: &[(&[&str], &[&str])] = &[
+        (&["freeze", "beku", "kunci", "scroll"], &["freeze"]),
+        (&["duplicate", "duplikat", "ganda", "kembar"], &["duplicate"]),
+        (&["merge", "gabung", "unmerge", "pisah"], &["merge"]),
+        (&["filter", "saring"], &["filter"]),
+        (&["sort", "urut"], &["sort"]),
+        (&["pivot", "ringkasan"], &["pivot"]),
+        (&["chart", "grafik", "diagram"], &["chart"]),
+        (&["sparkline", "mini"], &["sparkline"]),
+        (&["conditional", "kondisional", "highlight", "databar", "color scale"], &["conditional"]),
+        (&["validasi", "validation", "dropdown"], &["validation"]),
+        (&["comment", "komentar", "note", "catatan"], &["comment"]),
+        (&["pdf", "export", "cetak", "print", "page", "landscape", "portrait"], &["pdf", "pagesetup", "printarea"]),
+        (&["sheet", "lembar", "rename", "ganti nama", "tab"], &["sheet"]),
+        (&["insert", "sisip", "tambah baris", "tambah kolom", "delete row", "hapus baris"], &["insert", "delete"]),
+        (&["find", "replace", "cari", "ganti"], &["replace"]),
+        (&["protect", "lock", "password", "proteksi"], &["protect"]),
+        (&["border", "garis", "bingkai"], &["borders", "formatcells"]),
+        (&["undo", "batal", "redo"], &["undo", "redo"]),
+    ];
+    for (triggers, mapped) in mappings {
+        if triggers.iter().any(|t| low.contains(t)) {
+            for m in *mapped {
+                if !terms.contains(m) {
+                    terms.push(m);
+                }
+            }
+        }
+    }
+    for word in low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 4) {
+        if !matches!(
+            word,
+            "buat" | "buatkan" | "bikin" | "tolong" | "data" | "tabel" | "table" | "sheet" | "please" | "make" | "with" | "from" | "this"
+        ) && terms.len() < 8
+            && !terms.contains(&word)
+        {
+            terms.push(word);
+        }
+    }
+
+    let mut matched: Vec<&CommandInfo> = Vec::new();
+    for term in &terms {
+        for hit in search_commands(catalog, term, None, 6) {
+            if !matched.iter().any(|existing| existing.id == hit.id) {
+                matched.push(hit);
+                if matched.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if matched.len() >= limit {
+            break;
+        }
+    }
+    if matched.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("=== MATCHING GRIDCRAFT COMMANDS (run via execute_command) ===\n");
+    for cmd in matched {
+        let p: String = cmd.params.chars().take(90).collect();
+        if p.is_empty() {
+            out.push_str(&format!("- {} ({})\n", cmd.id, cmd.label));
+        } else {
+            out.push_str(&format!("- {} ({}) params: {p}\n", cmd.id, cmd.label));
+        }
+    }
+    out
+}
+
+/// Strip `<think>...</think>` reasoning blocks emitted by Qwen3, DeepSeek-R1, QwQ, and local
+/// reasoning SLMs so internal monologue never leaks into the UI or breaks tool extraction.
+pub(crate) fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        match after.find("</think>") {
+            Some(end) => {
+                rest = &after[end + "</think>".len()..];
+            }
+            None => {
+                // Unclosed `<think>` block at end of output: drop the unfinished monologue.
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Remove trailing commas before `}` or `]` outside string literals so minor SLM JSON slips still parse.
+pub(crate) fn repair_json_trailing_commas(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '}' | ']') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+const KNOWN_MCP_TOOLS: &[&str] = &[
+    "inspect_workbook",
+    "read_range",
+    "write_range",
+    "set_cell",
+    "get_cell",
+    "format_range",
+    "create_table",
+    "insert_chart",
+    "clear_range",
+    "delete_chart",
+    "evaluate_formula",
+    "list_commands",
+    "describe_command",
+    "execute_command",
+    "execute_commands",
+    "list_functions",
+    "select",
+    "sort_range",
+    "filter_range",
+    "filter",
+    "create_report",
+    "layout_sheet",
+    "undo",
+    "redo",
+    "ui_control",
+];
+
+/// Normalize a parsed JSON value into `(tool_name, arguments_object)`, forgiving SLM key aliases
+/// (`tool`/`function`/`command` for `name`; `parameters`/`params`/`args` for `arguments`) and
+/// routing direct command IDs (`home.bold`, `view.freezePanes`) to `execute_command`.
+pub(crate) fn normalize_tool_call_value(val: &Value) -> Option<(String, Value)> {
+    let obj = val.as_object()?;
+    let raw_name = obj
+        .get("name")
+        .or_else(|| obj.get("tool"))
+        .or_else(|| obj.get("function").and_then(|f| if f.is_string() { Some(f) } else { f.get("name") }))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+
+    let raw_args = obj
+        .get("arguments")
+        .or_else(|| obj.get("parameters"))
+        .or_else(|| obj.get("params"))
+        .or_else(|| obj.get("args"))
+        .or_else(|| obj.get("input"))
+        .or_else(|| obj.get("function").and_then(|f| f.get("arguments")));
+
+    let mut args = match raw_args {
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(Value::String(s)) => {
+            let fixed = repair_json_trailing_commas(s.trim());
+            serde_json::from_str::<Value>(&fixed).ok().filter(Value::is_object).unwrap_or_else(|| json!({}))
+        }
+        _ => {
+            // Flat tool object: `{"name":"sort_range","column":"Total","order":"desc"}`
+            let mut flat = Map::new();
+            for (k, v) in obj {
+                if !matches!(k.as_str(), "name" | "tool" | "function" | "arguments" | "parameters" | "params" | "args") {
+                    flat.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(flat)
+        }
+    };
+
+    if raw_name.is_empty() {
+        if obj.get("command").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+            return Some(("execute_command".to_string(), Value::Object(obj.clone())));
+        }
+        return None;
+    }
+
+    if raw_name == "filter" {
+        return Some(("filter_range".to_string(), args));
+    }
+
+    if KNOWN_MCP_TOOLS.iter().any(|&t| t.eq_ignore_ascii_case(raw_name)) {
+        let canonical = KNOWN_MCP_TOOLS.iter().copied().find(|t| t.eq_ignore_ascii_case(raw_name)).unwrap_or(raw_name);
+        return Some((canonical.to_string(), args));
+    }
+
+    // Direct GridCraft command id (e.g. `home.bold`, `view.freezePanes`) called as if it were a tool!
+    if let Some(map) = args.as_object_mut() {
+        let wrapped = json!({
+            "command": raw_name,
+            "params": Value::Object(map.clone())
+        });
+        return Some(("execute_command".to_string(), wrapped));
+    }
+    None
+}
+
+fn parse_tool_payload(raw_block: &str) -> Vec<(String, Value)> {
+    let trimmed =
+        raw_block.trim().trim_start_matches("```json").trim_start_matches("```tool_call").trim_start_matches("```").trim_end_matches("```").trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let repaired = repair_json_trailing_commas(trimmed);
+    if let Ok(val) = serde_json::from_str::<Value>(&repaired) {
+        if let Some(arr) = val.as_array() {
+            return arr.iter().filter_map(normalize_tool_call_value).collect();
+        }
+        if let Some(single) = normalize_tool_call_value(&val) {
+            return vec![single];
+        }
+    }
+    Vec::new()
+}
+
+/// Extract tool invocations from `<gridcraft_tool>...</gridcraft_tool>`, Qwen/Hermes
+/// `<tool_call>...</tool_call>`, or standalone fenced JSON blocks, returning `(calls, clean_text)`.
+pub(crate) fn extract_tool_invocations(raw: &str) -> (Vec<(String, Value)>, String) {
+    let stripped = strip_think_blocks(raw);
+    let mut calls: Vec<(String, Value)> = Vec::new();
+    let mut clean = String::new();
+    let mut cursor = stripped.as_str();
+
+    loop {
+        let next_gc = cursor.find("<gridcraft_tool>").map(|idx| (idx, "<gridcraft_tool>", "</gridcraft_tool>"));
+        let next_tc = cursor.find("<tool_call>").map(|idx| (idx, "<tool_call>", "</tool_call>"));
+        let picked = match (next_gc, next_tc) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some((start, open_tag, close_tag)) = picked else {
+            clean.push_str(cursor);
+            break;
+        };
+        clean.push_str(&cursor[..start]);
+        let after_open = &cursor[start + open_tag.len()..];
+        if let Some(end) = after_open.find(close_tag) {
+            calls.extend(parse_tool_payload(&after_open[..end]));
+            cursor = &after_open[end + close_tag.len()..];
+        } else {
+            // Unclosed tag at end of reply: still try parsing the trailing JSON!
+            let parsed = parse_tool_payload(after_open);
+            if parsed.is_empty() {
+                clean.push_str(after_open);
+            } else {
+                calls.extend(parsed);
+            }
+            break;
+        }
+    }
+
+    // Fallback for local SLMs that output a ```json {"name":"...", "arguments":{...}} ``` fence without tags
+    if calls.is_empty() && clean.contains("```") {
+        let mut rebuilt = String::new();
+        let mut rest = clean.as_str();
+        while let Some(f_start) = rest.find("```") {
+            rebuilt.push_str(&rest[..f_start]);
+            let after_fence = &rest[f_start + 3..];
+            if let Some(f_end) = after_fence.find("```") {
+                let inner = after_fence[..f_end].trim_start_matches("json").trim_start_matches("tool_call").trim();
+                let parsed = parse_tool_payload(inner);
+                if parsed.is_empty() {
+                    rebuilt.push_str(&rest[f_start..f_start + 3 + f_end + 3]);
+                } else {
+                    calls.extend(parsed);
+                }
+                rest = &after_fence[f_end + 3..];
+            } else {
+                rebuilt.push_str(&rest[f_start..]);
+                rest = "";
+                break;
+            }
+        }
+        rebuilt.push_str(rest);
+        clean = rebuilt;
+    } else if calls.is_empty() && clean.trim_start().starts_with('{') && clean.trim_end().ends_with('}') {
+        let parsed = parse_tool_payload(&clean);
+        if !parsed.is_empty() {
+            calls.extend(parsed);
+            clean.clear();
+        }
+    }
+
+    (calls, clean.trim().to_string())
+}
+
+/// Normalize formulas inside `create_report` rows before writing at `A2`:
+/// 1. Expands `{row}` placeholders (e.g. `"=B{row}*C{row}"` -> `"=B2*C2"` for `rows[0]`).
+/// 2. If `top_rows > 0` and the model wrote formulas assuming the title/subtitle/spacer rows were
+///    already above the header (e.g. `rows[0]` references row `2 + top_rows` such as `=B4*C4` when
+///    `top_rows == 2`), shifts those row references down by `top_rows` BEFORE `insert_rows(1, top_rows)`
+///    runs, so the final shifted sheet formulas land on the exact right rows!
+pub(crate) fn normalize_report_rows_formulas(rows: &[Vec<Value>], top_rows: u32) -> Vec<Vec<Value>> {
+    // Detect whether the first formula data row pre-counted `top_rows` (e.g. references row `2 + top_rows`).
+    let pre_shifted = if top_rows > 0 {
+        rows.iter()
+            .enumerate()
+            .find_map(|(idx, r)| {
+                let expected_pre = 2 + top_rows + idx as u32;
+                let expected_raw = 2 + idx as u32;
+                for cell in r {
+                    if let Some(s) = cell.as_str()
+                        && s.trim_start().starts_with('=')
+                        && !s.to_ascii_uppercase().contains("SUM(")
+                        && !s.contains("{row}")
+                    {
+                        if formula_references_row(s, expected_pre) && !formula_references_row(s, expected_raw) {
+                            return Some(true);
+                        }
+                        if formula_references_row(s, expected_raw) {
+                            return Some(false);
+                        }
+                    }
+                }
+                None
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    rows.iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let base_row_1 = 2 + idx as u32;
+            row.iter()
+                .map(|cell| {
+                    let Some(s) = cell.as_str() else { return cell.clone() };
+                    let trimmed = s.trim();
+                    if !trimmed.starts_with('=') {
+                        return cell.clone();
+                    }
+                    if trimmed.contains("{row}") {
+                        return Value::String(trimmed.replace("{row}", &base_row_1.to_string()));
+                    }
+                    if pre_shifted && top_rows > 0 {
+                        return Value::String(shift_formula_rows_down(trimmed, top_rows));
+                    }
+                    cell.clone()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn formula_references_row(formula: &str, row_1: u32) -> bool {
+    let target = row_1.to_string();
+    let bytes = formula.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || {
+            let p = bytes[i - 1] as char;
+            !p.is_ascii_alphanumeric() && p != '_'
+        };
+        if prev_ok {
+            let mut j = i;
+            if j < bytes.len() && bytes[j] == b'$' {
+                j += 1;
+            }
+            let c0 = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_alphabetic() {
+                j += 1;
+            }
+            if (1..=3).contains(&(j - c0)) {
+                if j < bytes.len() && bytes[j] == b'$' {
+                    j += 1;
+                }
+                if formula[j..].starts_with(&target) {
+                    let after = j + target.len();
+                    let next_ok = after >= bytes.len() || {
+                        let nx = bytes[after] as char;
+                        !nx.is_ascii_digit() && nx != '('
+                    };
+                    if next_ok {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn shift_formula_rows_down(formula: &str, delta: u32) -> String {
+    let bytes = formula.as_bytes();
+    let mut out = String::with_capacity(formula.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || {
+            let p = bytes[i - 1] as char;
+            !p.is_ascii_alphanumeric() && p != '_'
+        };
+        if prev_ok {
+            let mut j = i;
+            if j < bytes.len() && bytes[j] == b'$' {
+                j += 1;
+            }
+            let c0 = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_alphabetic() {
+                j += 1;
+            }
+            if (1..=3).contains(&(j - c0)) {
+                let mut k = j;
+                if k < bytes.len() && bytes[k] == b'$' {
+                    k += 1;
+                }
+                let d0 = k;
+                while k < bytes.len() && (bytes[k] as char).is_ascii_digit() {
+                    k += 1;
+                }
+                if k > d0 {
+                    let next_ok = k >= bytes.len() || (bytes[k] as char) != '(';
+                    if next_ok
+                        && let Ok(row_num) = formula[d0..k].parse::<u32>()
+                        && row_num > delta + 1
+                    {
+                        out.push_str(&formula[i..d0]);
+                        out.push_str(&(row_num - delta).to_string());
+                        i = k;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = formula[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1568,5 +2500,80 @@ mod tests {
         let spacers = report_spacer_after(&roles, &sections);
         assert!(spacers[2], "one spacer after a section subtotal before the next section");
         assert!(!spacers[5], "no free spacer before GROSS PROFIT, only section boundaries");
+    }
+
+    #[test]
+    fn slm_detection_and_compact_schema_shrink_prefill_without_dropping_core_tools() {
+        assert!(is_slm_model(true, "anything"));
+        assert!(is_slm_model(false, "qwen2.5:3b"));
+        assert!(is_slm_model(false, "qwen/qwen3-4b"));
+        assert!(is_slm_model(false, "llama3.2:1b"));
+        assert!(!is_slm_model(false, "claude-sonnet-5-5"));
+
+        let slm = openai_tools_slm();
+        let full = openai_tools(true, true);
+        let slm_len = serde_json::to_string(&slm).unwrap_or_default().len();
+        let full_len = serde_json::to_string(&full).unwrap_or_default().len();
+        assert!(slm_len * 2 < full_len, "SLM schema ({slm_len}) should be less than half of full schema ({full_len})");
+        let names = tool_schema_names(&slm);
+        for core in ["create_report", "layout_sheet", "write_range", "format_range", "insert_chart", "sort_range", "execute_command"] {
+            assert!(names.iter().any(|n| n == core), "missing SLM core tool {core}");
+        }
+    }
+
+    #[test]
+    fn bilingual_intent_analyzer_routes_indonesian_and_english_without_coordinate_bias() {
+        let (intent, guide) = analyze_user_intent("Buatkan laporan penjualan elektronik bulan ini", true, false);
+        assert_eq!(intent, UserIntent::BuildReportOrData);
+        assert!(guide.contains("create_report"));
+
+        let (intent, guide) = analyze_user_intent("Tabel saya angkanya jadi ###, tolong rapikan", false, true);
+        assert_eq!(intent, UserIntent::TidyLayout);
+        assert!(guide.contains("layout_sheet"));
+
+        let (intent, _) = analyze_user_intent("Urutkan dari harga termahal", false, true);
+        assert_eq!(intent, UserIntent::SortData);
+
+        let (intent, _) = analyze_user_intent("Buat grafik batang dari tabel ini", false, true);
+        assert_eq!(intent, UserIntent::ChartVisual);
+
+        let (intent, _) = analyze_user_intent("Siapa presiden pertama Indonesia?", true, false);
+        assert_eq!(intent, UserIntent::OutOfTopic);
+    }
+
+    #[test]
+    fn extract_tool_invocations_handles_qwen_tool_call_think_blocks_and_command_shortcuts() {
+        let qwen_out = "<think>User wants to sort descending by Total.</think>\n<tool_call>\n{\"name\": \"sort_range\", \"parameters\": {\"column\": \"Total\", \"order\": \"desc\",}}\n</tool_call>\nSorted by Total.";
+        let (calls, text) = extract_tool_invocations(qwen_out);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "sort_range");
+        assert_eq!(calls[0].1["column"], "Total");
+        assert_eq!(calls[0].1["order"], "desc");
+        assert_eq!(text, "Sorted by Total.");
+
+        let direct_cmd = "<gridcraft_tool>{\"name\":\"view.freezePanes\",\"arguments\":{\"cell\":\"A2\"}}</gridcraft_tool>";
+        let (calls2, text2) = extract_tool_invocations(direct_cmd);
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].0, "execute_command");
+        assert_eq!(calls2[0].1["command"], "view.freezePanes");
+        assert!(text2.is_empty());
+    }
+
+    #[test]
+    fn normalize_report_formulas_handles_placeholders_and_pre_shifted_title_rows() {
+        let templated = vec![vec![json!("Laptop"), json!(10), json!(1500), json!("=B{row}*C{row}")]];
+        let norm1 = normalize_report_rows_formulas(&templated, 2);
+        assert_eq!(norm1[0][3], json!("=B2*C2"));
+
+        // Model counted Title (row 1) + Spacer (row 2) + Header (row 3), writing =B4*C4 for rows[0]:
+        let pre_shifted = vec![
+            vec![json!("Laptop"), json!(10), json!(1500), json!("=B4*C4")],
+            vec![json!("Mouse"), json!(20), json!(250), json!("=B5*C5")],
+            vec![json!("TOTAL"), Value::Null, Value::Null, json!("=SUM(D4:D5)")],
+        ];
+        let norm2 = normalize_report_rows_formulas(&pre_shifted, 2);
+        assert_eq!(norm2[0][3], json!("=B2*C2"));
+        assert_eq!(norm2[1][3], json!("=B3*C3"));
+        assert_eq!(norm2[2][3], json!("=SUM(D2:D3)"));
     }
 }

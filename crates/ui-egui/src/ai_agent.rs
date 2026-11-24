@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use egui::{Color32, RichText, Stroke, Ui, vec2};
+use egui::{RichText, Stroke, Ui, vec2};
 use gridcraft_engine::core::{CellRef, RangeRef, col_to_letters, split_sheet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -248,18 +248,15 @@ impl CliAgent {
         let pairs: &[(&str, &str)] = match self {
             CliAgent::Agy => &[
                 ("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)"),
-                ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"),
                 ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
+                ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+                ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
                 ("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
-                ("gemini-4-argon-medium", "Gemini 4 Argon (Medium)"),
                 ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
-                ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
                 ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
-                ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
                 ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
-                ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
-                ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
                 ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+                ("gpt-oss-120b-medium", "GPT-OSS 120B"),
             ],
             CliAgent::Claude => &[
                 ("sonnet", "Claude Sonnet 5 (Default 1M)"),
@@ -305,10 +302,11 @@ pub struct CliModelInfo {
 
 impl CliModelInfo {
     pub fn badge_label(&self) -> String {
+        let title = if self.display_name.is_empty() || self.display_name == self.id { self.id.clone() } else { self.display_name.clone() };
         match &self.access {
-            CliModelAccess::Usable => format!("OK {} ({})", self.display_name, self.id),
-            CliModelAccess::Unavailable(_) => format!("X {} ({}) [Unavailable]", self.display_name, self.id),
-            CliModelAccess::Unknown => format!("• {} ({})", self.display_name, self.id),
+            CliModelAccess::Usable => format!("✓ {title}"),
+            CliModelAccess::Unavailable(_) => format!("✕ {title}"),
+            CliModelAccess::Unknown => title,
         }
     }
 }
@@ -499,6 +497,13 @@ pub struct AiAgentState {
     sessions: std::collections::HashMap<u64, ChatSession>,
     /// Document whose session is currently loaded into `messages`/`chat_input`.
     session_doc: Option<u64>,
+    /// Whether the backend setup drawer is expanded. Collapses automatically once connected so the
+    /// pane stays minimal and focused on the conversation.
+    pub config_expanded: bool,
+    /// Optional manual model ID input toggle on the API tab.
+    pub show_custom_api_model: bool,
+    /// Optional custom Ollama server URL toggle on the Local tab.
+    pub show_ollama_url: bool,
     /// Snapshot of Table 1's style/formula/table blueprint before the turn starts so merged tables match Table 1!
     #[cfg(not(target_arch = "wasm32"))]
     table_blueprint: Option<TableStyleBlueprint>,
@@ -576,6 +581,9 @@ impl Default for AiAgentState {
             control_port: None,
             sessions: std::collections::HashMap::new(),
             session_doc: None,
+            config_expanded: true,
+            show_custom_api_model: false,
+            show_ollama_url: false,
             #[cfg(not(target_arch = "wasm32"))]
             table_blueprint: None,
         }
@@ -732,13 +740,12 @@ impl AiAgentState {
         self.pending_toast = Some(format!("Process Error: {clean}"));
     }
 
-    /// Stop any active chat task immediately.
+    /// Stop any active chat task immediately without wiping prior conversation history.
     pub fn cancel_task(&mut self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
         if self.running {
             self.running = false;
-            self.messages.clear();
-            self.notify_error("Task was cancelled by user.");
+            self.messages.push(ChatEntry::System("Stopped.".into()));
         }
     }
 
@@ -930,6 +937,7 @@ impl AiAgentState {
                                 AgentMode::Ollama => self.ollama_status = status,
                             }
                             self.active_chat_backend = mode;
+                            self.config_expanded = false;
                             self.error_notification = None;
                         }
                         Err(err) => {
@@ -940,7 +948,7 @@ impl AiAgentState {
                                 AgentMode::Terminal => self.cli_status = status,
                                 AgentMode::Ollama => self.ollama_status = status,
                             }
-                            self.messages.clear();
+                            self.config_expanded = true;
                             self.notify_error(format!("Failed to connect to {}: {eng_err}", mode.short_label()));
                         }
                     }
@@ -959,7 +967,24 @@ impl AiAgentState {
                     self.ollama_models = models;
                     if !self.ollama_models.is_empty() {
                         if !self.ollama_models.contains(&self.ollama_model) {
-                            self.ollama_model = self.ollama_models[0].clone();
+                            // Prefer Qwen / Coder / Instruct local SLMs when picking the initial model.
+                            let best = self
+                                .ollama_models
+                                .iter()
+                                .find(|m| {
+                                    let low = m.to_ascii_lowercase();
+                                    low.contains("qwen") || low.contains("coder") || low.contains("llama") || low.contains("deepseek")
+                                })
+                                .unwrap_or(&self.ollama_models[0])
+                                .clone();
+                            self.ollama_model = best;
+                        }
+                        // Auto-connect local Ollama when models are ready so SLM users can type immediately.
+                        if matches!(self.ollama_status, ConnStatus::Disconnected) {
+                            self.ollama_status = ConnStatus::Connected(format!("Ollama ({})", self.ollama_model));
+                            if !self.api_status.is_connected() && !self.cli_status.is_connected() {
+                                self.active_chat_backend = AgentMode::Ollama;
+                            }
                         }
                     } else {
                         self.ollama_model.clear();
@@ -1028,18 +1053,15 @@ impl AiAgentState {
                     }
                 }
                 WorkerEvent::Error(e) => {
-                    // When the process fails, clear the chat history and show an English error notification!
                     self.running = false;
-                    self.messages.clear();
                     self.notify_error(e);
                 }
                 WorkerEvent::ConnectionLost { mode, reason } => {
-                    // When connection drops mid-process, clear the chat history and show an English error notification!
                     self.running = false;
-                    self.messages.clear();
                     let eng_reason = format_english_error(&reason);
-                    self.notify_error(format!("{eng_reason} — active task stopped and closed."));
+                    self.notify_error(format!("{eng_reason} — task stopped."));
                     self.disconnect_mode(mode, Some(eng_reason));
+                    self.config_expanded = true;
                 }
                 WorkerEvent::VoiceResult { language, result } => {
                     self.voice_listening = false;
@@ -1108,89 +1130,183 @@ fn format_english_error(raw: &str) -> String {
     clean
 }
 
-/// Render the AI Agent pane inside the right-hand task pane.
-pub fn show(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
-    let t = Tokens::get(ctx);
-    // The pane is right-anchored: keep every row inside the available width so long text can never
-    // widen the panel (which used to slide its left edge over the grid).
-    ui.set_width(ui.available_width());
+fn elide_text(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let kept: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
 
-    // Mode tabs. Switching tabs never disconnects a running backend.
-    ui.horizontal_wrapped(|ui| {
-        for (mode, label) in [(AgentMode::Api, "LLM API Key"), (AgentMode::Terminal, "Terminal Agent"), (AgentMode::Ollama, "Local (Ollama)")] {
-            let selected = app.ai_agent.mode == mode;
-            let connected = app.ai_agent.status_of(mode).is_connected();
-            let text = if connected {
-                RichText::new(format!("{label} (active)")).color(Color32::from_rgb(31, 157, 85)).strong()
-            } else {
-                RichText::new(label)
-            };
-            if ui.selectable_label(selected, text).clicked() {
-                app.ai_agent.mode = mode;
-                if connected {
-                    app.ai_agent.active_chat_backend = mode;
-                }
-                if mode == AgentMode::Ollama && !app.ai_agent.ollama_scanned && !app.ai_agent.ollama_scanning {
-                    start_ollama_scan(&mut app.ai_agent, ctx.clone());
-                }
+fn active_backend_summary(state: &AiAgentState) -> String {
+    state.active_backend_label(state.active_chat_backend)
+}
+
+impl AiAgentState {
+    fn active_backend_label(&self, mode: AgentMode) -> String {
+        match mode {
+            AgentMode::Api => {
+                let m = self.model.split('/').next_back().unwrap_or(&self.model);
+                format!("{} · {}", self.provider.label(), elide_text(m, 22))
+            }
+            AgentMode::Terminal => {
+                let cmd = if self.cli_agent == CliAgent::Custom { self.custom_cli_cmd.as_str() } else { self.cli_agent.cmd_name() };
+                format!("{cmd} · {}", elide_text(&self.cli_model, 22))
+            }
+            AgentMode::Ollama => {
+                let m = if self.ollama_model.is_empty() { "local" } else { self.ollama_model.as_str() };
+                format!("Local · {}", elide_text(m, 22))
             }
         }
-    });
-    ui.add_space(6.0);
+    }
+}
 
-    // Auto-scan Ollama models the first time the Local tab is viewed.
-    if app.ai_agent.mode == AgentMode::Ollama && !app.ai_agent.ollama_scanned && !app.ai_agent.ollama_scanning {
+/// Render the minimalist AI Agent pane inside the right-hand task pane.
+pub fn show(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
+    let t = Tokens::get(ctx);
+    ui.set_width(ui.available_width());
+
+    // Proactively scan local Ollama once so SLM users have their installed models ready immediately.
+    if !app.ai_agent.ollama_scanned && !app.ai_agent.ollama_scanning && app.ai_agent.mode == AgentMode::Ollama {
         start_ollama_scan(&mut app.ai_agent, ctx.clone());
     }
 
-    let viewed_mode = app.ai_agent.mode;
-    egui::Frame::NONE.fill(t.menu_bg).corner_radius(6.0).inner_margin(8.0).stroke(Stroke::new(1.0, t.separator)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        match viewed_mode {
-            AgentMode::Api => show_api_config(app, ui, ctx, &t),
-            AgentMode::Terminal => show_terminal_config(app, ui, ctx, &t),
-            AgentMode::Ollama => show_ollama_config(app, ui, ctx, &t),
-        }
-    });
+    app.ai_agent.sync_active_backend();
+    let connected = app.ai_agent.any_connected();
 
-    ui.add_space(6.0);
-    show_status_badge(app.ai_agent.status_of(viewed_mode), ui, &t);
+    if connected && !app.ai_agent.config_expanded {
+        show_compact_connected_bar(app, ui, &t);
+    } else {
+        show_setup_drawer(app, ui, ctx, &t, connected);
+    }
 
     if let Some(err_msg) = app.ai_agent.error_notification.clone() {
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let mut dismiss = false;
-        let err_border = Color32::from_rgb(210, 50, 50);
-        let err_bg = Color32::from_rgba_unmultiplied(210, 50, 50, 26);
-        egui::Frame::NONE.fill(err_bg).corner_radius(6.0).inner_margin(8.0).stroke(Stroke::new(1.0, err_border)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Error").font(theme::ui_bold(12.5)).color(err_border));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("x").on_hover_text("Dismiss").clicked() {
-                        dismiss = true;
-                    }
+        egui::Frame::NONE
+            .fill(t.notice_warn_bg)
+            .corner_radius(5.0)
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .stroke(Stroke::new(1.0, t.danger.gamma_multiply(0.55)))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                            dismiss = true;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(err_msg).font(theme::ui_font(11.5)).color(t.text)).wrap());
+                        });
+                    });
                 });
             });
-            ui.add(egui::Label::new(RichText::new(err_msg).font(theme::ui_font(12.0)).color(t.text)).wrap());
-        });
         if dismiss {
             app.ai_agent.error_notification = None;
         }
     }
 
     ui.add_space(6.0);
-    ui.separator();
-    show_history(app, ui, ctx, &t);
+    show_conversation(app, ui, ctx, &t, connected);
 }
 
-/// Cloud LLM API configuration: provider, API key, and the model to use.
-fn show_api_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &Tokens) {
+/// Single-line compact model bar shown once connected so the pane feels calm and spacious.
+fn show_compact_connected_bar(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
+    let summary = active_backend_summary(&app.ai_agent);
+    let connected_modes: Vec<AgentMode> =
+        [AgentMode::Ollama, AgentMode::Api, AgentMode::Terminal].into_iter().filter(|&m| app.ai_agent.status_of(m).is_connected()).collect();
+
+    egui::Frame::NONE.fill(t.menu_bg).corner_radius(6.0).inner_margin(egui::Margin::symmetric(8, 5)).stroke(Stroke::new(1.0, t.separator)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Setup").on_hover_text("Change backend or model").clicked() {
+                        app.ai_agent.mode = app.ai_agent.active_chat_backend;
+                        app.ai_agent.config_expanded = true;
+                    }
+                    if !app.ai_agent.messages.is_empty() && ui.small_button("Clear").on_hover_text("Clear conversation").clicked() {
+                        app.ai_agent.messages.clear();
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let (dot_rect, _) = ui.allocate_exact_size(vec2(9.0, 9.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 4.0, t.accent);
+                        if connected_modes.len() > 1 {
+                            let resp = ui
+                                .add(egui::Button::new(RichText::new(&summary).font(theme::ui_bold(12.0)).color(t.text)).frame(false))
+                                .on_hover_text("Click to switch between connected models");
+                            if resp.clicked()
+                                && let Some(pos) = connected_modes.iter().position(|&m| m == app.ai_agent.active_chat_backend)
+                            {
+                                app.ai_agent.active_chat_backend = connected_modes[(pos + 1) % connected_modes.len()];
+                            }
+                        } else {
+                            ui.label(RichText::new(summary).font(theme::ui_bold(12.0)).color(t.text));
+                        }
+                    });
+                });
+            });
+        },
+    );
+}
+
+/// Collapsible, uncluttered backend setup card.
+fn show_setup_drawer(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &Tokens, any_connected: bool) {
     ui.horizontal(|ui| {
-        ui.label("Provider:");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if any_connected && ui.small_button("Done").on_hover_text("Collapse setup").clicked() {
+                app.ai_agent.config_expanded = false;
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                for (mode, label) in [(AgentMode::Ollama, "Local"), (AgentMode::Api, "API Key"), (AgentMode::Terminal, "Terminal")] {
+                    let selected = app.ai_agent.mode == mode;
+                    let is_conn = app.ai_agent.status_of(mode).is_connected();
+                    let pill_text = if is_conn { format!("● {label}") } else { label.to_string() };
+                    let rich = if is_conn { RichText::new(pill_text).color(t.accent).strong() } else { RichText::new(pill_text) };
+                    if ui.selectable_label(selected, rich).clicked() {
+                        app.ai_agent.mode = mode;
+                        if is_conn {
+                            app.ai_agent.active_chat_backend = mode;
+                        }
+                        if mode == AgentMode::Ollama && !app.ai_agent.ollama_scanned && !app.ai_agent.ollama_scanning {
+                            start_ollama_scan(&mut app.ai_agent, ctx.clone());
+                        }
+                    }
+                }
+            });
+        });
+    });
+    ui.add_space(4.0);
+
+    let viewed_mode = app.ai_agent.mode;
+    egui::Frame::NONE.fill(t.menu_bg).corner_radius(6.0).inner_margin(8.0).stroke(Stroke::new(1.0, t.separator)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        match viewed_mode {
+            AgentMode::Api => show_api_config(app, ui, ctx, t),
+            AgentMode::Terminal => show_terminal_config(app, ui, ctx, t),
+            AgentMode::Ollama => show_ollama_config(app, ui, ctx, t),
+        }
+    });
+}
+
+fn form_label(ui: &mut Ui, width: f32, text: &str, t: &Tokens) {
+    ui.allocate_ui_with_layout(vec2(width, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.label(RichText::new(text).color(t.text_dim));
+    });
+}
+
+/// Minimal Cloud LLM API setup: Provider, API Key, Model, Connect.
+fn show_api_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &Tokens) {
+    let label_w = 54.0;
+    ui.horizontal(|ui| {
+        form_label(ui, label_w, "Provider", t);
         let current = app.ai_agent.provider;
+        let combo_w = (ui.available_width() - 4.0).max(90.0);
         craft_ui::ComboBox::from_id_salt("ai_provider_combo")
-            .selected_text(current.label())
-            .width((ui.available_width() - 8.0).max(120.0))
+            .selected_text(elide_text(current.label(), 26))
+            .width(combo_w)
             .show_ui(ui, |ui| {
                 for &provider in ApiProvider::ALL {
                     if ui.selectable_label(provider == current, provider.label()).clicked() {
@@ -1204,117 +1320,108 @@ fn show_api_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &Tok
 
     if app.ai_agent.provider == ApiProvider::Custom {
         ui.horizontal(|ui| {
-            ui.label("Endpoint:");
+            form_label(ui, label_w, "URL", t);
             ui.add(
                 egui::TextEdit::singleline(&mut app.ai_agent.base_url).hint_text("https://your-endpoint.com/v1").desired_width(ui.available_width()),
             );
         });
     }
 
+    let mut connect_on_enter = false;
     ui.horizontal(|ui| {
-        ui.label("API Key:");
+        form_label(ui, label_w, "API Key", t);
         let show_key = app.ai_agent.show_api_key;
-        let toggle_label = if show_key { "Hide" } else { "Show" };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button(toggle_label).clicked() {
+            if ui.small_button(if show_key { "Hide" } else { "Show" }).clicked() {
                 app.ai_agent.show_api_key = !app.ai_agent.show_api_key;
             }
             let response = ui.add(
-                egui::TextEdit::singleline(&mut app.ai_agent.api_key)
-                    .password(!show_key)
-                    .hint_text("Enter API key (sk-...)")
-                    .desired_width(ui.available_width()),
+                egui::TextEdit::singleline(&mut app.ai_agent.api_key).password(!show_key).hint_text("sk-...").desired_width(ui.available_width()),
             );
             if response.changed() && matches!(app.ai_agent.api_status, ConnStatus::Failed(_)) {
                 app.ai_agent.api_status = ConnStatus::Disconnected;
+            }
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !app.ai_agent.api_key.trim().is_empty() {
+                connect_on_enter = true;
             }
         });
     });
 
     ui.horizontal(|ui| {
-        ui.label("Model:");
-        let selected = if app.ai_agent.model.is_empty() { "(choose a model)".to_string() } else { app.ai_agent.model.clone() };
-        craft_ui::ComboBox::from_id_salt("ai_api_model_combo")
-            .selected_text(selected)
-            .width((ui.available_width() - 92.0).max(130.0))
-            .show_ui(ui, |ui| {
-                let models = app.ai_agent.api_models.clone();
-                if models.is_empty() {
-                    ui.label(RichText::new("No models loaded yet - refresh or type an id below.").small().color(t.text_dim));
+        form_label(ui, label_w, "Model", t);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button(if app.ai_agent.show_custom_api_model { "List" } else { "Type" })
+                .on_hover_text("Toggle between model dropdown and custom model ID")
+                .clicked()
+            {
+                app.ai_agent.show_custom_api_model = !app.ai_agent.show_custom_api_model;
+            }
+            let scanning = app.ai_agent.api_models_scanning;
+            if !app.ai_agent.show_custom_api_model
+                && ui.add_enabled(!scanning, egui::Button::new("↻").small()).on_hover_text("Load models from provider").clicked()
+            {
+                start_api_model_scan(&mut app.ai_agent, ctx.clone());
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if app.ai_agent.show_custom_api_model {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.ai_agent.model)
+                            .hint_text("Model ID (e.g. deepseek-chat)")
+                            .desired_width(ui.available_width()),
+                    );
+                } else {
+                    let selected = if app.ai_agent.model.is_empty() { "(select)".to_string() } else { elide_text(&app.ai_agent.model, 24) };
+                    let combo_w = (ui.available_width() - 4.0).max(80.0);
+                    craft_ui::ComboBox::from_id_salt("ai_api_model_combo")
+                        .selected_text(selected)
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            let models = app.ai_agent.api_models.clone();
+                            for model in models {
+                                if ui.selectable_label(app.ai_agent.model == model, model.as_str()).clicked() {
+                                    app.ai_agent.select_api_model(model);
+                                }
+                            }
+                        })
+                        .response
+                        .accessible_name("Model");
                 }
-                for model in models {
-                    let is_selected = app.ai_agent.model == model;
-                    if ui.selectable_label(is_selected, model.as_str()).clicked() {
-                        app.ai_agent.select_api_model(model);
-                    }
-                }
-            })
-            .response
-            .accessible_name("Model");
-        let scanning = app.ai_agent.api_models_scanning;
-        let label = if scanning { "Loading..." } else { "Refresh" };
-        if ui.add_enabled(!scanning, egui::Button::new(label)).on_hover_text("Load the models this API key can use (GET /models)").clicked() {
-            start_api_model_scan(&mut app.ai_agent, ctx.clone());
-        }
+            });
+        });
     });
-
-    ui.horizontal(|ui| {
-        ui.label("Custom model:");
-        ui.add(
-            egui::TextEdit::singleline(&mut app.ai_agent.model)
-                .hint_text("e.g. deepseek-chat / deepseek-reasoner / gpt-5.5")
-                .desired_width(ui.available_width()),
-        );
-    });
-
-    if let Some(err) = app.ai_agent.api_models_error.clone() {
-        ui.add(egui::Label::new(RichText::new(err).small().color(Color32::from_rgb(210, 50, 50))).wrap());
-    } else if app.ai_agent.api_models.is_empty() {
-        ui.add(
-            egui::Label::new(RichText::new("Choose a model from the list or type an id, then connect.").small().italics().color(t.text_dim)).wrap(),
-        );
-    } else {
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!(
-                    "{} models available (provider list + built-in candidates). Pick one or type another id; Connect verifies it first.",
-                    app.ai_agent.api_models.len()
-                ))
-                .small()
-                .color(t.text_dim),
-            )
-            .wrap(),
-        );
-    }
 
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let is_connecting = app.ai_agent.api_status.is_connecting();
         let is_connected = app.ai_agent.api_status.is_connected();
-        let button_text = if is_connecting {
-            "Connecting..."
+        let btn = if is_connecting {
+            "Connecting…"
         } else if is_connected {
-            "Verify / Reconnect"
+            "Reconnect"
         } else {
             "Connect"
         };
-        if ui.add_enabled(!is_connecting, egui::Button::new(button_text)).clicked() {
+        if ui.add_enabled(!is_connecting, egui::Button::new(btn)).clicked() || connect_on_enter {
             start_api_verify(&mut app.ai_agent, ctx.clone());
         }
-        if (is_connected || is_connecting) && ui.button("Disconnect").clicked() {
+        if (is_connected || is_connecting) && ui.small_button("Disconnect").clicked() {
             app.ai_agent.disconnect_mode(AgentMode::Api, None);
         }
+        show_inline_status(app.ai_agent.status_of(AgentMode::Api), ui, t);
     });
 }
 
-/// Terminal CLI agent configuration: CLI agent, model and per-account model check.
+/// Minimal Terminal CLI agent setup: Agent, Model, instant Connect.
 fn show_terminal_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &Tokens) {
+    let label_w = 54.0;
     ui.horizontal(|ui| {
-        ui.label("CLI agent:");
+        form_label(ui, label_w, "Agent", t);
         let current = app.ai_agent.cli_agent;
+        let combo_w = (ui.available_width() - 4.0).max(90.0);
         craft_ui::ComboBox::from_id_salt("ai_cli_combo")
-            .selected_text(current.label())
-            .width((ui.available_width() - 8.0).max(120.0))
+            .selected_text(elide_text(current.label(), 26))
+            .width(combo_w)
             .show_ui(ui, |ui| {
                 for &agent in CliAgent::ALL {
                     if ui.selectable_label(agent == current, agent.label()).clicked() && agent != current {
@@ -1328,10 +1435,8 @@ fn show_terminal_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t:
 
     if app.ai_agent.cli_agent == CliAgent::Custom {
         ui.horizontal(|ui| {
-            ui.label("Command:");
-            ui.add(
-                egui::TextEdit::singleline(&mut app.ai_agent.custom_cli_cmd).hint_text("e.g. agy, claude, codex").desired_width(ui.available_width()),
-            );
+            form_label(ui, label_w, "Cmd", t);
+            ui.add(egui::TextEdit::singleline(&mut app.ai_agent.custom_cli_cmd).hint_text("e.g. agy, claude").desired_width(ui.available_width()));
         });
     }
 
@@ -1345,131 +1450,139 @@ fn show_terminal_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t:
 
     let mut model_changed_to: Option<String> = None;
     ui.horizontal(|ui| {
-        ui.label("Model:");
-        craft_ui::ComboBox::from_id_salt("ai_cli_model_combo")
-            .selected_text(selected_badge)
-            .width((ui.available_width() - 78.0).max(110.0))
-            .show_ui(ui, |ui| {
-                let models = app.ai_agent.cli_models.clone();
-                for item in models {
-                    let is_selected = app.ai_agent.cli_model == item.id;
-                    let label = match &item.access {
-                        CliModelAccess::Usable => RichText::new(item.badge_label()).color(Color32::from_rgb(31, 157, 85)),
-                        CliModelAccess::Unavailable(_) => RichText::new(item.badge_label()).color(Color32::from_rgb(210, 50, 50)),
-                        CliModelAccess::Unknown => RichText::new(item.badge_label()),
-                    };
-                    let response = ui.selectable_label(is_selected, label);
-                    let response = if let CliModelAccess::Unavailable(reason) = &item.access {
-                        response.on_hover_text(format!("Unavailable: {reason}"))
-                    } else {
-                        response
-                    };
-                    if response.clicked() && !is_selected {
-                        model_changed_to = Some(item.id.clone());
-                    }
-                }
-            })
-            .response
-            .accessible_name("Model");
-
-        let scanning = app.ai_agent.cli_scanning_models || app.ai_agent.cli_status.is_connecting();
-        let scan_label = if app.ai_agent.cli_scanning_models { "Checking..." } else { "Check" };
-        if ui.add_enabled(!scanning, egui::Button::new(scan_label)).on_hover_text("Check which models your account can use").clicked() {
-            start_cli_scan_all_models(&mut app.ai_agent, ctx.clone());
-        }
+        form_label(ui, label_w, "Model", t);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let scanning = app.ai_agent.cli_scanning_models || app.ai_agent.cli_status.is_connecting();
+            let probe_lbl = if app.ai_agent.cli_scanning_models { "…" } else { "Test" };
+            if ui
+                .add_enabled(!scanning, egui::Button::new(probe_lbl).small())
+                .on_hover_text("Optional: probe account quota across listed models")
+                .clicked()
+            {
+                start_cli_scan_all_models(&mut app.ai_agent, ctx.clone());
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let combo_w = (ui.available_width() - 4.0).max(80.0);
+                craft_ui::ComboBox::from_id_salt("ai_cli_model_combo")
+                    .selected_text(elide_text(&selected_badge, 24))
+                    .width(combo_w)
+                    .show_ui(ui, |ui| {
+                        let models = app.ai_agent.cli_models.clone();
+                        for item in models {
+                            let is_selected = app.ai_agent.cli_model == item.id;
+                            let label = match &item.access {
+                                CliModelAccess::Usable => RichText::new(item.badge_label()).color(t.accent),
+                                CliModelAccess::Unavailable(_) => RichText::new(item.badge_label()).color(t.danger),
+                                CliModelAccess::Unknown => RichText::new(item.badge_label()),
+                            };
+                            let resp = ui.selectable_label(is_selected, label);
+                            let resp = if let CliModelAccess::Unavailable(reason) = &item.access {
+                                resp.on_hover_text(format!("Unavailable: {reason}"))
+                            } else {
+                                resp
+                            };
+                            if resp.clicked() && !is_selected {
+                                model_changed_to = Some(item.id.clone());
+                            }
+                        }
+                    })
+                    .response
+                    .accessible_name("Model");
+            });
+        });
     });
 
     if let Some(new_model) = model_changed_to {
         app.ai_agent.cli_model = new_model;
-        start_cli_verify(&mut app.ai_agent, ctx.clone());
-    }
-
-    let usable_count = app.ai_agent.cli_models.iter().filter(|model| model.access == CliModelAccess::Usable).count();
-    let unavailable_count = app.ai_agent.cli_models.iter().filter(|model| matches!(model.access, CliModelAccess::Unavailable(_))).count();
-    if usable_count > 0 || unavailable_count > 0 {
-        ui.label(RichText::new(format!("Account models: {usable_count} usable, {unavailable_count} unavailable")).small().color(t.text_dim));
-    } else {
-        ui.add(egui::Label::new(RichText::new("Pick a model, then connect to verify it.").small().italics().color(t.text_dim)).wrap());
+        if app.ai_agent.cli_status.is_connected() {
+            let cmd = if app.ai_agent.cli_agent == CliAgent::Custom {
+                app.ai_agent.custom_cli_cmd.clone()
+            } else {
+                app.ai_agent.cli_agent.cmd_name().to_string()
+            };
+            app.ai_agent.cli_status = ConnStatus::Connected(format!("{cmd} ({})", app.ai_agent.cli_model));
+        }
     }
 
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let is_connecting = app.ai_agent.cli_status.is_connecting();
         let is_connected = app.ai_agent.cli_status.is_connected();
-        let button_text = if is_connecting {
-            "Verifying..."
+        let btn = if is_connecting {
+            "Checking…"
         } else if is_connected {
-            "Verify / Reconnect"
+            "Reconnect"
         } else {
             "Connect"
         };
-        if ui.add_enabled(!is_connecting, egui::Button::new(button_text)).clicked() {
+        if ui.add_enabled(!is_connecting, egui::Button::new(btn)).clicked() {
             start_cli_verify(&mut app.ai_agent, ctx.clone());
         }
-        if (is_connected || is_connecting) && ui.button("Disconnect").clicked() {
+        if (is_connected || is_connecting) && ui.small_button("Disconnect").clicked() {
             app.ai_agent.disconnect_mode(AgentMode::Terminal, None);
         }
+        show_inline_status(app.ai_agent.status_of(AgentMode::Terminal), ui, t);
     });
 }
 
-/// Local Ollama configuration: URL and installed models.
+/// Minimal Local SLM / Ollama setup: Model picker (auto-scanned), optional URL toggle, Connect.
 fn show_ollama_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &Tokens) {
+    let label_w = 54.0;
     ui.horizontal(|ui| {
-        ui.label("Ollama URL:");
-        ui.add(egui::TextEdit::singleline(&mut app.ai_agent.ollama_url).hint_text("http://127.0.0.1:11434").desired_width(ui.available_width()));
-    });
-
-    ui.horizontal(|ui| {
-        ui.label("Installed model:");
+        form_label(ui, label_w, "Model", t);
         let has_models = !app.ai_agent.ollama_models.is_empty();
-        let selected_text = if app.ai_agent.ollama_scanning {
-            "Scanning Ollama...".to_string()
-        } else if has_models {
-            app.ai_agent.ollama_model.clone()
-        } else {
-            "(no models installed)".to_string()
-        };
-
-        ui.add_enabled_ui(has_models && !app.ai_agent.ollama_scanning, |ui| {
-            craft_ui::ComboBox::from_id_salt("ai_ollama_model_combo")
-                .selected_text(selected_text)
-                .width((ui.available_width() - 78.0).max(110.0))
-                .show_ui(ui, |ui| {
-                    let models = app.ai_agent.ollama_models.clone();
-                    for model in models {
-                        if ui.selectable_label(app.ai_agent.ollama_model == model, &model).clicked() {
-                            app.ai_agent.ollama_model = model;
-                        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("URL").on_hover_text("Configure custom local Ollama/OpenAI URL").clicked() {
+                app.ai_agent.show_ollama_url = !app.ai_agent.show_ollama_url;
+            }
+            if ui.add_enabled(!app.ai_agent.ollama_scanning, egui::Button::new("↻").small()).on_hover_text("Scan local Ollama models").clicked() {
+                start_ollama_scan(&mut app.ai_agent, ctx.clone());
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let selected_text = if app.ai_agent.ollama_scanning {
+                    "Scanning…".to_string()
+                } else if has_models {
+                    elide_text(&app.ai_agent.ollama_model, 22)
+                } else {
+                    "(no local models)".to_string()
+                };
+                let combo_w = (ui.available_width() - 4.0).max(80.0);
+                let mut picked_model: Option<String> = None;
+                ui.add_enabled_ui(has_models && !app.ai_agent.ollama_scanning, |ui| {
+                    craft_ui::ComboBox::from_id_salt("ai_ollama_model_combo")
+                        .selected_text(selected_text)
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            let models = app.ai_agent.ollama_models.clone();
+                            for model in models {
+                                if ui.selectable_label(app.ai_agent.ollama_model == model, &model).clicked() {
+                                    picked_model = Some(model);
+                                }
+                            }
+                        })
+                        .response
+                        .accessible_name("Installed model");
+                });
+                if let Some(m) = picked_model {
+                    app.ai_agent.ollama_model = m.clone();
+                    if app.ai_agent.ollama_status.is_connected() {
+                        app.ai_agent.ollama_status = ConnStatus::Connected(format!("Ollama ({m})"));
                     }
-                })
-                .response
-                .accessible_name("Installed model");
+                }
+            });
         });
-
-        let scan_label = if app.ai_agent.ollama_scanning { "Scanning..." } else { "Scan" };
-        if ui.add_enabled(!app.ai_agent.ollama_scanning, egui::Button::new(scan_label)).on_hover_text("Scan the models installed in Ollama").clicked()
-        {
-            start_ollama_scan(&mut app.ai_agent, ctx.clone());
-        }
     });
 
-    if app.ai_agent.ollama_scanning {
-        ui.label(RichText::new("Detecting models installed in Ollama...").small().italics().color(t.text_dim));
-    } else if let Some(err) = &app.ai_agent.ollama_scan_error {
-        ui.add(egui::Label::new(RichText::new(err.clone()).small().color(Color32::from_rgb(210, 50, 50))).wrap());
-    } else if app.ai_agent.ollama_scanned && app.ai_agent.ollama_models.is_empty() {
-        ui.add(
-            egui::Label::new(
-                RichText::new("No models installed. Run `ollama pull llama3.2` in a terminal, then Scan.")
-                    .small()
-                    .color(Color32::from_rgb(220, 140, 0)),
-            )
-            .wrap(),
-        );
-    } else if !app.ai_agent.ollama_models.is_empty() {
-        ui.label(
-            RichText::new(format!("{} models installed in Ollama.", app.ai_agent.ollama_models.len())).small().color(Color32::from_rgb(31, 157, 85)),
-        );
+    if app.ai_agent.show_ollama_url {
+        ui.horizontal(|ui| {
+            form_label(ui, label_w, "Server", t);
+            ui.add(egui::TextEdit::singleline(&mut app.ai_agent.ollama_url).hint_text("http://127.0.0.1:11434").desired_width(ui.available_width()));
+        });
+    }
+
+    if app.ai_agent.ollama_scanned && app.ai_agent.ollama_models.is_empty() && !app.ai_agent.ollama_scanning {
+        let hint = app.ai_agent.ollama_scan_error.as_deref().unwrap_or("Run `ollama pull qwen2.5:3b` in a terminal, then click ↻.");
+        ui.add(egui::Label::new(RichText::new(elide_text(hint, 90)).small().color(t.text_dim)).wrap());
     }
 
     ui.add_space(4.0);
@@ -1477,271 +1590,245 @@ fn show_ollama_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &
         let is_connecting = app.ai_agent.ollama_status.is_connecting();
         let is_connected = app.ai_agent.ollama_status.is_connected();
         let can_connect = !is_connecting && !app.ai_agent.ollama_models.is_empty();
-        let button_text = if is_connecting {
-            "Connecting..."
+        let btn = if is_connecting {
+            "Connecting…"
         } else if is_connected {
-            "Reconnect"
+            "Use Local"
         } else {
             "Connect"
         };
-        if ui.add_enabled(can_connect, egui::Button::new(button_text)).clicked() {
-            start_ollama_verify(&mut app.ai_agent, ctx.clone());
+        if ui.add_enabled(can_connect, egui::Button::new(btn)).clicked() {
+            if is_connected {
+                app.ai_agent.active_chat_backend = AgentMode::Ollama;
+                app.ai_agent.config_expanded = false;
+            } else {
+                start_ollama_verify(&mut app.ai_agent, ctx.clone());
+            }
         }
-        if (is_connected || is_connecting) && ui.button("Disconnect").clicked() {
+        if (is_connected || is_connecting) && ui.small_button("Disconnect").clicked() {
             app.ai_agent.disconnect_mode(AgentMode::Ollama, None);
         }
+        show_inline_status(app.ai_agent.status_of(AgentMode::Ollama), ui, t);
     });
 }
 
-fn show_status_badge(status: &ConnStatus, ui: &mut Ui, t: &Tokens) {
-    let (dot_color, text) = match status {
-        ConnStatus::Disconnected => (t.text_dim, "Status: not connected".to_string()),
-        ConnStatus::Connecting => (Color32::from_rgb(230, 168, 0), "Status: verifying connection and model...".to_string()),
-        ConnStatus::Connected(info) => (Color32::from_rgb(31, 157, 85), format!("Connected: {info}")),
-        ConnStatus::Failed(err) => (Color32::from_rgb(210, 50, 50), format!("Connection failed: {err}")),
+fn show_inline_status(status: &ConnStatus, ui: &mut Ui, t: &Tokens) {
+    let (color, label) = match status {
+        ConnStatus::Disconnected => (t.text_dim, "Offline"),
+        ConnStatus::Connecting => (t.notice_warn_border, "Checking…"),
+        ConnStatus::Connected(_) => (t.accent, "● Ready"),
+        ConnStatus::Failed(_) => (t.danger, "Failed"),
     };
-    ui.horizontal_wrapped(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
-        ui.painter().circle_filled(rect.center(), 4.5, dot_color);
-        ui.add(egui::Label::new(RichText::new(text).color(dot_color).strong()).wrap());
-    });
+    ui.label(RichText::new(label).small().color(color));
 }
 
-/// The pane's single subsection: what the agent has been asked and what it did.
-fn show_history(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &Tokens) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("History").font(theme::ui_bold(13.0)));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if app.ai_agent.running && ui.small_button("Stop").clicked() {
-                app.ai_agent.cancel_task();
-            }
-            if !app.ai_agent.messages.is_empty() && ui.small_button("Clear").on_hover_text("Clear history").clicked() {
-                app.ai_agent.messages.clear();
-            }
-        });
-    });
-    ui.add_space(4.0);
+/// Conversation stream + pinned minimalist prompt bar.
+fn show_conversation(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &Tokens, connected: bool) {
+    let voice_banner_h =
+        if app.ai_agent.voice_listening || app.ai_agent.voice_transcribing || app.ai_agent.voice_status.is_some() { 22.0 } else { 0.0 };
+    let input_area_h = 54.0 + voice_banner_h;
+    let stream_h = (ui.available_height() - input_area_h).max(96.0);
 
-    let connected = app.ai_agent.any_connected();
-    let input_height = if connected { 86.0 } else { 0.0 };
-    let history_height = (ui.available_height() - input_height - 12.0).max(120.0);
-
-    if app.ai_agent.messages.is_empty() {
-        ui.add(
-            egui::Label::new(
-                RichText::new("No activity yet. Ask the agent to do something and its actions will appear here.").small().italics().color(t.text_dim),
-            )
-            .wrap(),
-        );
-        ui.add_space(4.0);
-    } else {
-        egui::ScrollArea::vertical().id_salt("ai_history_scroll").max_height(history_height).auto_shrink([false, false]).stick_to_bottom(true).show(
-            ui,
-            |ui| {
-                ui.set_width(ui.available_width());
-                for entry in &app.ai_agent.messages {
-                    match entry {
-                        ChatEntry::User(message) => {
-                            egui::Frame::NONE
-                                .fill(t.accent.gamma_multiply(0.18))
-                                .corner_radius(6.0)
-                                .inner_margin(7.0)
-                                .stroke(Stroke::new(1.0, t.accent.gamma_multiply(0.5)))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(RichText::new("You").small().strong().color(t.accent));
-                                    ui.add(egui::Label::new(message).wrap());
-                                });
-                        }
-                        ChatEntry::Assistant(message) => {
-                            egui::Frame::NONE.fill(t.menu_bg).corner_radius(6.0).inner_margin(8.0).stroke(Stroke::new(1.0, t.separator)).show(
-                                ui,
-                                |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(RichText::new("AI Agent").small().strong().color(Color32::from_rgb(31, 157, 85)));
-                                    ui.add_space(2.0);
-                                    render_clean_assistant_message(ui, message, t);
-                                },
-                            );
-                        }
-                        ChatEntry::ToolCall { name: _, summary, is_error } => {
-                            let accent_color = if *is_error { Color32::from_rgb(210, 50, 50) } else { Color32::from_rgb(31, 157, 85) };
-                            let icon = if *is_error { "X" } else { "OK" };
-                            let clean_summary = summary.replace('*', "");
-                            egui::Frame::NONE
-                                .fill(t.window)
-                                .corner_radius(4.0)
-                                .inner_margin(egui::Margin::symmetric(7, 4))
-                                .stroke(Stroke::new(1.0, accent_color.gamma_multiply(0.45)))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(icon).small().strong().color(accent_color));
-                                        ui.add(
-                                            egui::Label::new(RichText::new(clean_summary).small().color(if *is_error {
-                                                accent_color
-                                            } else {
-                                                t.text
-                                            }))
-                                            .wrap(),
-                                        );
-                                    });
-                                });
-                        }
-                        ChatEntry::System(message) => {
-                            ui.add(egui::Label::new(RichText::new(message).small().italics().color(t.text_dim)).wrap());
+    egui::ScrollArea::vertical().id_salt("ai_history_scroll").max_height(stream_h).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if app.ai_agent.messages.is_empty() {
+            ui.add_space(10.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(if connected {
+                        "Describe what you want on this sheet."
+                    } else {
+                        "Connect a local SLM, API key, or CLI agent above to start."
+                    })
+                    .font(theme::ui_font(12.0))
+                    .color(t.text_dim),
+                )
+                .wrap(),
+            );
+            if connected {
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (chip, draft) in [
+                        ("Sales report", "Create a sales report with 10 products, formulas, and totals"),
+                        ("Tidy layout", "Clean up column widths, number formats, and table layout"),
+                        ("Add chart", "Create a comparison column chart from this table"),
+                    ] {
+                        if ui.small_button(chip).on_hover_text(draft).clicked() {
+                            app.ai_agent.chat_input = draft.to_string();
                         }
                     }
+                });
+            }
+            return;
+        }
+
+        for entry in &app.ai_agent.messages {
+            match entry {
+                ChatEntry::User(message) => {
+                    egui::Frame::NONE.fill(t.accent_soft).corner_radius(6.0).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(message).font(theme::ui_font(12.0)).color(t.text)).wrap());
+                    });
                     ui.add_space(4.0);
                 }
-                if app.ai_agent.running {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new("Agent is working...").small().italics().color(t.text_dim));
+                ChatEntry::Assistant(message) => {
+                    egui::Frame::NONE
+                        .fill(t.menu_bg)
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .stroke(Stroke::new(1.0, t.separator))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            render_clean_assistant_message(ui, message, t);
+                        });
+                    ui.add_space(4.0);
+                }
+                ChatEntry::ToolCall { name: _, summary, is_error } => {
+                    let color = if *is_error { t.danger } else { t.accent };
+                    let mark = if *is_error { "✕" } else { "✓" };
+                    let clean_summary = summary.replace('*', "");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(mark).small().strong().color(color));
+                        ui.add(
+                            egui::Label::new(RichText::new(clean_summary).font(theme::ui_font(11.0)).color(if *is_error {
+                                color
+                            } else {
+                                t.text_dim
+                            }))
+                            .wrap(),
+                        );
                     });
+                    ui.add_space(2.0);
                 }
-            },
-        );
-    }
-
-    ui.add_space(4.0);
-
-    if !connected {
-        ui.add(egui::Label::new(RichText::new("Connect a backend above to give the agent work.").small().italics().color(t.text_dim)).wrap());
-        return;
-    }
-
-    let mut trigger_send = false;
-    // The microphone button sits between the input box and Send (desktop only).
-    let mic_width = if cfg!(not(target_arch = "wasm32")) { 34.0 } else { 0.0 };
-    ui.horizontal(|ui| {
-        let response = ui.add_sized(
-            vec2((ui.available_width() - 62.0 - mic_width).max(80.0), 46.0),
-            egui::TextEdit::multiline(&mut app.ai_agent.chat_input)
-                .hint_text("Ask the AI Agent to build data, formulas, tables, formats, charts... (Enter to send)"),
-        );
-        if response.has_focus()
-            && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
-            && !app.ai_agent.chat_input.trim().is_empty()
-            && !app.ai_agent.running
-        {
-            trigger_send = true;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let listening = app.ai_agent.voice_listening;
-            let transcribing = app.ai_agent.voice_transcribing;
-            let color = if listening { Color32::from_rgb(210, 50, 50) } else { t.text_dim };
-            let (rect, resp) = ui.allocate_exact_size(vec2(mic_width, 46.0), egui::Sense::click());
-            if resp.hovered() && !transcribing {
-                ui.painter().rect_filled(rect, 4.0, t.menu_bg);
+                ChatEntry::System(message) => {
+                    ui.add(egui::Label::new(RichText::new(message).small().italics().color(t.text_dim)).wrap());
+                    ui.add_space(2.0);
+                }
             }
-            crate::icons::paint(ui.painter(), rect.shrink2(vec2(8.0, 10.0)), Icon::Mic, color);
-            let resp = resp.on_hover_text(if listening {
-                "Stop recording"
-            } else if transcribing {
-                "Transcribing with the local Whisper model..."
-            } else {
-                "Voice input: record one utterance; the text goes into the input box (local Whisper: English, Indonesian and more)"
+        }
+        if app.ai_agent.running {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Working…").small().color(t.text_dim));
             });
-            if resp.clicked() && !transcribing {
-                if listening {
-                    app.ai_agent.stop_voice_input();
-                } else {
-                    app.ai_agent.start_voice_input(ctx.clone());
-                }
-            }
         }
-        ui.vertical(|ui| {
-            let can_send = !app.ai_agent.running && !app.ai_agent.chat_input.trim().is_empty();
-            if ui.add_enabled(can_send, egui::Button::new("Send")).clicked() {
-                trigger_send = true;
-            }
-            if app.ai_agent.running && ui.small_button("Stop").clicked() {
-                app.ai_agent.cancel_task();
-            }
-        });
     });
 
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        // Which microphone to record from; the list comes from the speech helper.
-        if !app.ai_agent.voice_devices_loaded && !app.ai_agent.voice_devices_loading {
-            app.ai_agent.refresh_voice_devices(ctx.clone());
-        }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Mic:").small().color(t.text_dim));
-            let selected = app
-                .ai_agent
-                .voice_device
-                .and_then(|index| app.ai_agent.voice_devices.get(index).cloned())
-                .unwrap_or_else(|| "Default microphone".to_string());
-            let mut chosen: Option<Option<usize>> = None;
-            craft_ui::ComboBox::from_id_salt("ai_voice_device")
-                .selected_text(selected)
-                .width((ui.available_width() - 70.0).max(120.0))
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(app.ai_agent.voice_device.is_none(), "Default microphone").clicked() {
-                        chosen = Some(None);
-                    }
-                    for (index, name) in app.ai_agent.voice_devices.iter().enumerate() {
-                        if ui.selectable_label(app.ai_agent.voice_device == Some(index), name).clicked() {
-                            chosen = Some(Some(index));
-                        }
-                    }
-                })
-                .response
-                .accessible_name("Microphone");
-            if let Some(device) = chosen {
-                app.ai_agent.voice_device = device;
-            }
-            if app.ai_agent.voice_devices_loading {
-                ui.spinner();
-            } else if ui.small_button("Refresh").clicked() {
-                app.ai_agent.voice_devices_loaded = false;
-                app.ai_agent.refresh_voice_devices(ctx.clone());
-            }
-        });
-    }
+    ui.add_space(4.0);
 
     if app.ai_agent.voice_transcribing {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.add(
-                egui::Label::new(
-                    RichText::new("Transcribing with the local multilingual Whisper model... (first use downloads ~75 MB)")
-                        .small()
-                        .italics()
-                        .color(t.text_dim),
-                )
-                .wrap(),
-            );
+            ui.label(RichText::new("Transcribing speech…").small().color(t.text_dim));
         });
     } else if app.ai_agent.voice_listening {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.add(
-                egui::Label::new(RichText::new("Recording... click the mic again when you finish speaking.").small().italics().color(t.text_dim))
-                    .wrap(),
-            );
+            ui.label(RichText::new("Listening… click mic to finish").small().color(t.danger));
         });
     } else if let Some(status) = &app.ai_agent.voice_status {
-        ui.add(egui::Label::new(RichText::new(status).small().italics().color(t.text_dim)).wrap());
+        ui.label(RichText::new(elide_text(status, 48)).small().color(t.text_dim));
     }
 
+    let mut trigger_send = false;
+    egui::Frame::NONE.fill(t.input_bg).corner_radius(6.0).inner_margin(egui::Margin::symmetric(6, 5)).stroke(Stroke::new(1.0, t.input_border)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if app.ai_agent.running {
+                        if ui.button("Stop").on_hover_text("Stop active task").clicked() {
+                            app.ai_agent.cancel_task();
+                        }
+                    } else {
+                        let can_send = connected && !app.ai_agent.chat_input.trim().is_empty();
+                        if ui.add_enabled(can_send, egui::Button::new("Send")).clicked() {
+                            trigger_send = true;
+                        }
+                    }
+
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let listening = app.ai_agent.voice_listening;
+                        let transcribing = app.ai_agent.voice_transcribing;
+                        let mic_color = if listening { t.danger } else { t.text_dim };
+                        let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::click());
+                        if resp.hovered() && !transcribing {
+                            ui.painter().rect_filled(rect, 4.0, t.hover);
+                        }
+                        crate::icons::paint(ui.painter(), rect.shrink(5.0), Icon::Mic, mic_color);
+                        let resp = resp.on_hover_text(if listening { "Stop recording" } else { "Voice input (right-click to select microphone)" });
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Voice input"));
+                        if resp.clicked() && !transcribing {
+                            app.ai_agent.voice_status = None;
+                            if listening {
+                                app.ai_agent.stop_voice_input();
+                            } else {
+                                app.ai_agent.start_voice_input(ctx.clone());
+                            }
+                        }
+                        resp.context_menu(|ui| {
+                            if !app.ai_agent.voice_devices_loaded && !app.ai_agent.voice_devices_loading {
+                                app.ai_agent.refresh_voice_devices(ctx.clone());
+                            }
+                            ui.label(RichText::new("Microphone").small().color(t.text_dim));
+                            if ui.selectable_label(app.ai_agent.voice_device.is_none(), "Default microphone").clicked() {
+                                app.ai_agent.voice_device = None;
+                                ui.close();
+                            }
+                            for (index, name) in app.ai_agent.voice_devices.clone().into_iter().enumerate() {
+                                if ui.selectable_label(app.ai_agent.voice_device == Some(index), &name).clicked() {
+                                    app.ai_agent.voice_device = Some(index);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Refresh microphones").clicked() {
+                                app.ai_agent.voice_devices_loaded = false;
+                                app.ai_agent.refresh_voice_devices(ctx.clone());
+                            }
+                        });
+                    }
+
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let hint = if connected { "Ask to build tables, formulas, charts…" } else { "Connect a model above…" };
+                        let resp = ui.add_enabled(
+                            connected,
+                            egui::TextEdit::singleline(&mut app.ai_agent.chat_input)
+                                .frame(egui::Frame::NONE)
+                                .hint_text(hint)
+                                .desired_width(ui.available_width()),
+                        );
+                        if resp.has_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
+                            && connected
+                            && !app.ai_agent.chat_input.trim().is_empty()
+                            && !app.ai_agent.running
+                        {
+                            trigger_send = true;
+                        }
+                    });
+                });
+            });
+        },
+    );
+
     if trigger_send {
+        app.ai_agent.voice_status = None;
         let prompt = app.ai_agent.chat_input.trim().to_string();
         app.ai_agent.chat_input.clear();
         send_chat_prompt(&mut app.ai_agent, prompt, ctx.clone());
     }
 }
 
-/// Sanitize and compact AI replies so there are ZERO raw `*` / markdown symbols and the output is concise & tidy.
+/// Sanitize and compact AI replies so there are ZERO raw `*` / markdown symbols or `<think>` monologues.
 fn sanitize_and_compact_reply(raw: &str) -> String {
+    let without_think = crate::ai_tools::strip_think_blocks(raw);
     let mut cleaned_lines: Vec<String> = Vec::new();
     let mut in_code_fence = false;
 
-    for raw_line in raw.lines() {
+    for raw_line in without_think.lines() {
         let trimmed = raw_line.trim();
         if trimmed.starts_with("```") {
             in_code_fence = !in_code_fence;
@@ -2042,21 +2129,12 @@ fn start_cli_verify(state: &mut AiAgentState, ctx: egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = std::thread::Builder::new().name("ai-verify-cli".into()).spawn(move || {
-            if !check_internet_online(None) {
-                let _ = tx.send(WorkerEvent::ConnResult {
-                    mode: AgentMode::Terminal,
-                    result: Err("No internet connection detected.".into()),
-                    resolved_model: None,
-                    models: None,
-                });
-                ctx.request_repaint();
-                return;
-            }
-
-            // 1. Discover dynamic models if supported (e.g. `agy models` or `~/.codex/models_cache.json`)
+            // 1. Discover dynamic models fast (`agy models` or `~/.codex/models_cache.json`).
+            let mut binary_ok = false;
             if cli == CliAgent::Agy {
                 ensure_clean_agy_mcp_config();
                 if let Some(discovered) = discover_agy_models(&cmd_str, &cancel) {
+                    binary_ok = true;
                     let _ = tx.send(WorkerEvent::CliModelsDiscovered { agent: cli, models: discovered });
                     ctx.request_repaint();
                 }
@@ -2071,15 +2149,20 @@ fn start_cli_verify(state: &mut AiAgentState, ctx: egui::Context) {
                 return;
             }
 
-            // 2. Actively verify whether the user's account can use `chosen_model`!
-            let verify_res = verify_cli_model_usable(cli, &cmd_str, &chosen_model, &cancel);
+            // 2. Fast CLI binary check (`--version`) so Connect unlocks the chat box in <100ms
+            //    instead of blocking on a 60s LLM generation round-trip (use `Test` to probe quota).
+            let ready = if binary_ok {
+                Ok(())
+            } else {
+                run_process_cancellable_with_stdin(&cmd_str, &["--version"], None, None, &cancel, true, 5).map(|_| ())
+            };
             if cancel.load(Ordering::SeqCst) {
                 return;
             }
 
-            match verify_res {
-                Ok(info) => {
-                    let _ = tx.send(WorkerEvent::CliModelVerified { agent: cli, model_id: chosen_model.clone(), usable: Ok(()) });
+            match ready {
+                Ok(()) => {
+                    let info = format!("{cmd_str} ({chosen_model})");
                     let _ = tx.send(WorkerEvent::ConnResult {
                         mode: AgentMode::Terminal,
                         result: Ok(info),
@@ -2088,10 +2171,9 @@ fn start_cli_verify(state: &mut AiAgentState, ctx: egui::Context) {
                     });
                 }
                 Err(err_reason) => {
-                    let _ = tx.send(WorkerEvent::CliModelVerified { agent: cli, model_id: chosen_model.clone(), usable: Err(err_reason.clone()) });
                     let _ = tx.send(WorkerEvent::ConnResult {
                         mode: AgentMode::Terminal,
-                        result: Err(format!("Model '{chosen_model}' is not available for your account: {err_reason}")),
+                        result: Err(format!("CLI `{cmd_str}` not found or unavailable: {err_reason}")),
                         resolved_model: None,
                         models: None,
                     });
@@ -2310,37 +2392,41 @@ fn start_ollama_verify(state: &mut AiAgentState, ctx: egui::Context) {
     }
 }
 
-/// Detect installed models in Ollama using both `GET /api/tags` and `ollama list` CLI.
+/// Detect installed models in Ollama using fast in-process HTTP (`GET /api/tags`), falling back to `ollama list` CLI only if needed.
 #[cfg(not(target_arch = "wasm32"))]
 fn discover_installed_ollama_models(base_url: &str, cancel: &AtomicBool) -> (Vec<String>, Option<String>) {
     let mut models = Vec::new();
     let mut api_err = None;
+    let tags_url = format!("{base_url}/api/tags");
 
-    if check_endpoint_reachable(base_url) {
-        let tags_url = format!("{base_url}/api/tags");
+    let http_res = if tags_url.starts_with("http://") {
+        local_http_request("GET", &tags_url, &[], None, cancel, 3)
+    } else {
         let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-        match run_process_cancellable_with_stdin(curl_bin, &["-sS", "--max-time", "6", &tags_url], None, None, cancel, true, 10) {
-            Ok(out) => {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&out)
-                    && let Some(arr) = parsed.get("models").and_then(Value::as_array)
-                {
-                    for m in arr {
-                        if let Some(name) = m.get("name").or_else(|| m.get("model")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-                            && !models.iter().any(|x| x == name)
-                        {
-                            models.push(name.to_string());
-                        }
+        run_process_cancellable_with_stdin(curl_bin, &["-sS", "--max-time", "5", &tags_url], None, None, cancel, true, 6)
+    };
+
+    match http_res {
+        Ok(out) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&out)
+                && let Some(arr) = parsed.get("models").and_then(Value::as_array)
+            {
+                for m in arr {
+                    if let Some(name) = m.get("name").or_else(|| m.get("model")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                        && !models.iter().any(|x| x == name)
+                    {
+                        models.push(name.to_string());
                     }
                 }
             }
-            Err(e) => api_err = Some(format!("Failed to access Ollama API: {e}")),
         }
-    } else {
-        api_err = Some(format!("Ollama server at {base_url} is not reachable (make sure Ollama is running)."));
+        Err(e) => api_err = Some(format!("Ollama server at {base_url} is not reachable ({e}).")),
     }
 
-    // Also check `ollama list` CLI so installed models are detected even if URL differs
-    if let Ok(cli_out) = run_process_cancellable_with_stdin("ollama", &["list"], None, None, cancel, true, 6) {
+    // Only spawn `ollama list` CLI when `/api/tags` returned nothing.
+    if models.is_empty()
+        && let Ok(cli_out) = run_process_cancellable_with_stdin("ollama", &["list"], None, None, cancel, true, 4)
+    {
         for line in cli_out.lines().skip(1) {
             if let Some(first_col) = line.split_whitespace().next() {
                 let name = first_col.trim();
@@ -2728,8 +2814,13 @@ fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context
         let _ = std::thread::Builder::new().name("ai-chat-worker".into()).spawn(move || {
             match backend {
                 AgentMode::Api => {
-                    if !check_internet_online(Some(&base_url)) {
-                        let _ = tx.send(WorkerEvent::ConnectionLost { mode: AgentMode::Api, reason: "No internet connection detected".into() });
+                    let api_is_local =
+                        base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") || base_url.starts_with("http://[::1]");
+                    if api_is_local && !check_endpoint_reachable(&base_url) {
+                        let _ = tx.send(WorkerEvent::ConnectionLost {
+                            mode: AgentMode::Api,
+                            reason: format!("Local API server at {base_url} is unreachable"),
+                        });
                         ctx.request_repaint();
                         return;
                     }
@@ -2744,7 +2835,7 @@ fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context
                         &tx,
                         &cancel,
                         &ctx,
-                        false,
+                        api_is_local,
                         full_tool_access,
                         include_command_catalog,
                         allow_ui_tools,
@@ -2778,11 +2869,6 @@ fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context
                     );
                 }
                 AgentMode::Terminal => {
-                    if !check_internet_online(None) {
-                        let _ = tx.send(WorkerEvent::ConnectionLost { mode: AgentMode::Terminal, reason: "No internet connection detected".into() });
-                        ctx.request_repaint();
-                        return;
-                    }
                     let cmd = if cli_agent == CliAgent::Custom { custom_cli } else { cli_agent.cmd_name().to_string() };
                     run_cli_agent_turn(
                         cli_agent,
@@ -2811,14 +2897,13 @@ fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context
 // ============================================================================
 
 const SYSTEM_PROMPT: &str = "You are the built-in AI Agent inside GridCraft, a Rust-native spreadsheet. \
-Work on the open workbook with the provided tools. Follow the ROLE AND GROUND RULES above: work orders \
-are executed, questions about the workbook are answered from tool results, GridCraft or spreadsheet \
-questions get a 1-3 line answer plus an offer to do it, and out-of-topic questions are declined. \
-When the sheet is empty and the user asks for a report, list or data, build it yourself with write_range, \
-formulas, number formats, a table and (when asked) a chart. Keep replies short plain text: no asterisks, \
-no markdown tables, at most 3 lines. Always English. Never fabricate command ids, values or results.\
-If native function calling is unavailable, emit tool calls as: \
-<gridcraft_tool>{\"name\":\"write_range\",\"arguments\":{\"range\":\"A1\",\"values\":[[\"Product\",\"Qty\",\"Price\",\"Total\"],[\"Item A\",10,150000,\"=B2*C2\"]]}}</gridcraft_tool>";
+Work on the open workbook using the provided tools. Follow the ROLE AND GROUND RULES above: execute work orders \
+directly, answer workbook questions from live context or tool results, give 1-3 line answers to spreadsheet questions, \
+and decline out-of-topic requests. Prefer semantic, range-optional tools (create_report for new reports/tables, \
+layout_sheet to tidy existing sheets, sort_range/filter_range by column header name, insert_chart without guessing \
+ranges) and always use '=' formulas for calculated values. Keep replies short plain text (1-3 lines, no asterisks, \
+no markdown tables). Never fabricate command ids, values or results. \
+If native function calling is unavailable, emit tool calls inside <gridcraft_tool>{\"name\":\"...\",\"arguments\":{...}}</gridcraft_tool>.";
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
@@ -2902,6 +2987,38 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
         "ai.cleanup_orphaned_charts" => {
             let cleaned = cleanup_orphaned_charts_on_app(app);
             Some(json!({"ok": true, "result": {"cleaned": cleaned}}))
+        }
+        "ai.batch_execute" => {
+            let Some(items) = params.get("commands").and_then(Value::as_array) else {
+                return Some(json!({"ok": false, "error": "missing `commands` array"}));
+            };
+            let stop_on_error = params.get("stop_on_error").and_then(Value::as_bool).unwrap_or(false);
+            let label = params.get("label").and_then(Value::as_str).unwrap_or("AI Agent");
+            let can_group = items.len() > 1
+                && !items.iter().any(|item| {
+                    let cmd = item.get("command").and_then(Value::as_str).unwrap_or("");
+                    matches!(cmd, "edit.undo" | "edit.redo") || cmd.starts_with("file.")
+                });
+            let group_token = if can_group { app.session.group_begin(label).ok() } else { None };
+            let mut results = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let cmd = item.get("command").and_then(Value::as_str).unwrap_or("");
+                let p = item.get("params").cloned().unwrap_or_else(|| json!({}));
+                match app.run(cmd, if p.is_null() { json!({}) } else { p }) {
+                    Ok(v) => results.push(json!({"index": index, "command": cmd, "ok": true, "result": v})),
+                    Err(e) => {
+                        results.push(json!({"index": index, "command": cmd, "ok": false, "error": e}));
+                        if stop_on_error {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(token) = group_token {
+                let _ = app.session.group_end(token);
+            }
+            let failed = results.iter().filter(|r| r.get("ok").and_then(Value::as_bool) != Some(true)).count();
+            Some(json!({"ok": true, "result": {"ran": results.len(), "failed": failed, "results": results}}))
         }
         _ => None,
     }
@@ -3533,7 +3650,7 @@ fn apply_table_blueprint_on_app(app: &mut SheetApp, merge_requested: bool) -> bo
 /// and reset multi-cell selection so no filter dropdown buttons or selection boxes remain!
 #[cfg(not(target_arch = "wasm32"))]
 fn deep_clear_on_app(app: &mut SheetApp, range_opt: Option<RangeRef>) {
-    app.selected_chart = None;
+    app.selected_object = None;
     app.grid.filter_menu = None;
     app.editor = None;
     app.text_box_editor = None;
@@ -3682,10 +3799,11 @@ fn cleanup_orphaned_charts_on_app(app: &mut SheetApp) -> bool {
     }
     sh.charts = keep_charts;
 
-    if let Some(sel_id) = app.selected_chart
-        && !sh.charts.iter().any(|c| c.id == sel_id)
+    if let Some(sel) = app.selected_object
+        && sel.kind == gridcraft_engine::model::ObjKind::Chart
+        && !sh.charts.iter().any(|c| c.id == sel.id)
     {
-        app.selected_chart = None;
+        app.selected_object = None;
     }
 
     changed
@@ -4177,17 +4295,15 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
     let mut specs = Vec::new();
 
     if detail_cols.len() >= 2 && detail_compatible {
-        // Spec 1: Clustered Column comparing all compatible detail columns (e.g. Q1, Q2, Q3, Q4)
         specs.push(ComparisonSpec {
             chart_type: "column".into(),
             subtype: String::new(),
             cat_col: cat.col,
             val_cols: detail_cols.iter().map(|c| c.col).collect(),
             multi_range: make_multi_range(cat, &detail_cols),
-            title: format!("Perbandingan {} per {}", join_headers(&detail_cols), cat.header),
+            title: format!("{} by {}", join_headers(&detail_cols), cat.header),
         });
 
-        // Spec 2: Pie / Doughnut of Total column (or last detail column)
         let pie_col = total_cols.first().copied().or_else(|| detail_cols.last().copied()).unwrap_or(detail_cols[0]);
         specs.push(ComparisonSpec {
             chart_type: "pie".into(),
@@ -4195,10 +4311,9 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
             cat_col: cat.col,
             val_cols: vec![pie_col.col],
             multi_range: make_multi_range(cat, &[pie_col]),
-            title: format!("Proporsi {} per {}", pie_col.header, cat.header),
+            title: format!("{} Share by {}", pie_col.header, cat.header),
         });
 
-        // Spec 3: Horizontal Bar of Rate/Growth column (or Line with Markers of first vs last detail column)
         if let Some(&rate_col) = rate_cols.first() {
             specs.push(ComparisonSpec {
                 chart_type: "bar".into(),
@@ -4206,7 +4321,7 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
                 cat_col: cat.col,
                 val_cols: vec![rate_col.col],
                 multi_range: make_multi_range(cat, &[rate_col]),
-                title: format!("Perbandingan {} per {}", rate_col.header, cat.header),
+                title: format!("{} by {}", rate_col.header, cat.header),
             });
         } else {
             let first_last = if detail_cols.len() >= 3 { vec![detail_cols[0], detail_cols[detail_cols.len() - 1]] } else { vec![detail_cols[0]] };
@@ -4216,21 +4331,19 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
                 cat_col: cat.col,
                 val_cols: first_last.iter().map(|c| c.col).collect(),
                 multi_range: make_multi_range(cat, &first_last),
-                title: format!("Perbandingan {} per {}", join_headers(&first_last), cat.header),
+                title: format!("{} by {}", join_headers(&first_last), cat.header),
             });
         }
 
-        // Spec 4: Line with markers
         specs.push(ComparisonSpec {
             chart_type: "line".into(),
             subtype: "markers".into(),
             cat_col: cat.col,
             val_cols: detail_cols.iter().map(|c| c.col).collect(),
             multi_range: make_multi_range(cat, &detail_cols),
-            title: format!("Tren {} per {}", join_headers(&detail_cols), cat.header),
+            title: format!("{} Trend by {}", join_headers(&detail_cols), cat.header),
         });
     } else if all_metrics.len() >= 2 {
-        // Multiple numeric metrics with different scales (e.g. Price, Units Sold, Total) -> plot each metric in its own visual!
         let m0 = all_metrics[0];
         let m1 = all_metrics.get(1).copied().unwrap_or(m0);
         let m2 = all_metrics.get(2).copied().or_else(|| total_cols.first().copied()).unwrap_or(m1);
@@ -4241,7 +4354,7 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
             cat_col: cat.col,
             val_cols: vec![m0.col],
             multi_range: make_multi_range(cat, &[m0]),
-            title: format!("Perbandingan {} per {}", m0.header, cat.header),
+            title: format!("{} by {}", m0.header, cat.header),
         });
         specs.push(ComparisonSpec {
             chart_type: "doughnut".into(),
@@ -4249,7 +4362,7 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
             cat_col: cat.col,
             val_cols: vec![m2.col],
             multi_range: make_multi_range(cat, &[m2]),
-            title: format!("Proporsi {} per {}", m2.header, cat.header),
+            title: format!("{} Share by {}", m2.header, cat.header),
         });
         specs.push(ComparisonSpec {
             chart_type: "bar".into(),
@@ -4257,7 +4370,7 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
             cat_col: cat.col,
             val_cols: vec![m1.col],
             multi_range: make_multi_range(cat, &[m1]),
-            title: format!("Perbandingan {} per {}", m1.header, cat.header),
+            title: format!("{} by {}", m1.header, cat.header),
         });
         specs.push(ComparisonSpec {
             chart_type: "line".into(),
@@ -4265,10 +4378,9 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
             cat_col: cat.col,
             val_cols: vec![m0.col],
             multi_range: make_multi_range(cat, &[m0]),
-            title: format!("Tren {} per {}", m0.header, cat.header),
+            title: format!("{} Trend by {}", m0.header, cat.header),
         });
     } else {
-        // Single numeric column (e.g. Name | Category | Value) -> 3 distinct chart types bound cleanly to it!
         let m = all_metrics[0];
         specs.push(ComparisonSpec {
             chart_type: "column".into(),
@@ -4276,7 +4388,7 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
             cat_col: cat.col,
             val_cols: vec![m.col],
             multi_range: make_multi_range(cat, &[m]),
-            title: format!("Perbandingan {} per {}", m.header, cat.header),
+            title: format!("{} by {}", m.header, cat.header),
         });
         specs.push(ComparisonSpec {
             chart_type: "doughnut".into(),
@@ -4284,7 +4396,7 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
             cat_col: cat.col,
             val_cols: vec![m.col],
             multi_range: make_multi_range(cat, &[m]),
-            title: format!("Proporsi Kontribusi {} per {}", m.header, cat.header),
+            title: format!("{} Share by {}", m.header, cat.header),
         });
         specs.push(ComparisonSpec {
             chart_type: "bar".into(),
@@ -4292,7 +4404,7 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
             cat_col: cat.col,
             val_cols: vec![m.col],
             multi_range: make_multi_range(cat, &[m]),
-            title: format!("Ranking {} per {}", m.header, cat.header),
+            title: format!("{} Ranking by {}", m.header, cat.header),
         });
         specs.push(ComparisonSpec {
             chart_type: "line".into(),
@@ -4300,7 +4412,7 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
             cat_col: cat.col,
             val_cols: vec![m.col],
             multi_range: make_multi_range(cat, &[m]),
-            title: format!("Tren {} per {}", m.header, cat.header),
+            title: format!("{} Trend by {}", m.header, cat.header),
         });
     }
 
@@ -4332,14 +4444,9 @@ fn dashboard_chart_anchor(table: &DetectedTable, chart_index: usize) -> String {
     }
 }
 
-/// Build a comprehensive, coordinate-labelled description of the active workbook, sheets, tables,
-/// columns, and cell values so Cloud API, Local Ollama, and Terminal Agents all know the exact grid state!
+/// Format a full workbook & table description from an already-fetched `SheetSnapshot`.
 #[cfg(not(target_arch = "wasm32"))]
-fn build_live_workbook_context(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context) -> String {
-    let Some(snap) = detect_sheet_tables(control_tx, ctx) else {
-        return "=== LIVE WORKBOOK CONTEXT ===\n(Could not read workbook state)\n".into();
-    };
-
+fn format_live_workbook_context(snap: &SheetSnapshot) -> String {
     let mut out = String::new();
     out.push_str("=== LIVE GRID & TABLE CONTEXT ===\n");
     out.push_str(&format!(
@@ -4427,6 +4534,56 @@ fn build_live_workbook_context(control_tx: &Option<Sender<ControlRequest>>, ctx:
     out.push_str(&snap.markdown_grid);
     out.push_str("=================================\n");
     out
+}
+
+/// Build an adaptive workbook digest `(context_text, sheet_is_empty, has_tables)`:
+/// - `compact == true` (SLM / fast local / Terminal mode): crisp schema + 16-row preview (~4x fewer
+///   tokens, avoiding coordinate clutter while giving exact column names and values).
+/// - `compact == false` (large cloud models): full table & grid snapshot.
+#[cfg(not(target_arch = "wasm32"))]
+fn build_adaptive_workbook_context(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context, compact: bool) -> (String, bool, bool) {
+    let Some(snap) = detect_sheet_tables(control_tx, ctx) else {
+        return ("=== LIVE WORKBOOK CONTEXT ===\n(Could not read workbook state)\n".into(), true, false);
+    };
+    let is_empty = snap.used_range.is_none();
+    let has_tables = !snap.tables.is_empty();
+    if !compact {
+        return (format_live_workbook_context(&snap), is_empty, has_tables);
+    }
+
+    let mut out = String::new();
+    out.push_str("=== LIVE GRID & TABLE CONTEXT ===\n");
+    out.push_str(&format!("Sheet: \"{}\" | Active Cell: {} | Selection: {}\n", snap.active_sheet, snap.active_cell, snap.selection));
+    if snap.all_sheets.len() > 1 {
+        let names: Vec<&str> = snap.all_sheets.iter().filter_map(|s| s.get("name").and_then(Value::as_str)).collect();
+        out.push_str(&format!("Sheets: {}\n", names.join(", ")));
+    }
+    let Some(ur) = snap.used_range else {
+        out.push_str("Sheet Status: EMPTY (no data cells yet).\n");
+        return (out, true, false);
+    };
+    out.push_str(&format!("Used Range: {}\n", ur.a1()));
+    for (ti, t) in snap.tables.iter().take(3).enumerate() {
+        let cols: Vec<String> = t.columns.iter().map(|c| format!("{}: \"{}\" ({:?})", c.letter, c.header, c.kind)).collect();
+        out.push_str(&format!(
+            "Table #{} ({}) rows {}..{}{} | Columns: {}\n",
+            ti + 1,
+            t.full_range.a1(),
+            t.data_start_row + 1,
+            t.data_end_row + 1,
+            t.totals_row.map(|r| format!(", totals row {}", r + 1)).unwrap_or_default(),
+            cols.join(", ")
+        ));
+    }
+    if !snap.existing_charts.is_empty() {
+        out.push_str(&format!("Existing Charts: {}\n", snap.existing_charts.len()));
+    }
+    let preview_lines: Vec<&str> = snap.markdown_grid.lines().take(18).collect();
+    if !preview_lines.is_empty() {
+        out.push_str(&preview_lines.join("\n"));
+        out.push('\n');
+    }
+    (out, false, has_tables)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4564,7 +4721,7 @@ fn humanize_tool_start(name: &str, args: &Value) -> String {
         "evaluate_formula" => "Evaluating the formula…".into(),
         "list_commands" => {
             let search = args.get("search").and_then(Value::as_str).unwrap_or("");
-            if search.is_empty() { "Mencari command GridCraft…".into() } else { format!("Mencari command \"{search}\"…") }
+            if search.is_empty() { "Searching GridCraft commands…".into() } else { format!("Searching command \"{search}\"…") }
         }
         "describe_command" => {
             let cmd = args.get("command").and_then(Value::as_str).unwrap_or("command");
@@ -4574,7 +4731,7 @@ fn humanize_tool_start(name: &str, args: &Value) -> String {
             let n = args.get("commands").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
             format!("Running {n} commands…")
         }
-        "list_functions" => "Mencari fungsi worksheet…".into(),
+        "list_functions" => "Searching worksheet functions…".into(),
         "get_cell" => {
             if r.is_empty() {
                 "Reading the cell…".into()
@@ -4584,18 +4741,19 @@ fn humanize_tool_start(name: &str, args: &Value) -> String {
         }
         "select" => {
             if r.is_empty() {
-                "Memilih range…".into()
+                "Selecting range…".into()
             } else {
-                format!("Memilih {r}…")
+                format!("Selecting {r}…")
             }
         }
         "sort_range" => {
             if r.is_empty() {
-                "Mengurutkan data…".into()
+                "Sorting data…".into()
             } else {
-                format!("Mengurutkan {r}…")
+                format!("Sorting {r}…")
             }
         }
+        "filter_range" | "filter" => "Filtering table…".into(),
         "undo" => "Undo…".into(),
         "redo" => "Redo…".into(),
         "create_report" => "Building a clean report…".into(),
@@ -4680,9 +4838,9 @@ fn humanize_tool_done(name: &str, args: &Value, result: &Value) -> String {
         }
         "select" => {
             if r.is_empty() {
-                "Selection diperbarui".into()
+                "Updated selection".into()
             } else {
-                format!("Selection diperbarui ke {r}")
+                format!("Selected {r}")
             }
         }
         "sort_range" => {
@@ -4692,6 +4850,7 @@ fn humanize_tool_done(name: &str, args: &Value, result: &Value) -> String {
                 format!("Sorted {r}")
             }
         }
+        "filter_range" | "filter" => "Filtered table".into(),
         "undo" => "Undone".into(),
         "redo" => "Redone".into(),
         "create_report" => "Built a clean report".into(),
@@ -4951,13 +5110,13 @@ fn smart_insert_chart(
     let cat_header = table.columns.iter().find(|c| c.col == chosen_cat_col).map(|c| c.header.as_str()).unwrap_or("Category");
 
     let resolved_title = final_title.unwrap_or_else(|| {
-        let prefix = match req_type.as_str() {
-            "pie" | "doughnut" => "Proporsi",
-            "line" | "area" => "Tren",
-            "bar" => "Ranking",
-            _ => "Perbandingan",
-        };
-        format!("{prefix} {} per {cat_header}", val_headers.join(", "))
+        let joined = val_headers.join(", ");
+        match req_type.as_str() {
+            "pie" | "doughnut" => format!("{joined} Share by {cat_header}"),
+            "line" | "area" => format!("{joined} Trend by {cat_header}"),
+            "bar" => format!("{joined} Ranking by {cat_header}"),
+            _ => format!("{joined} by {cat_header}"),
+        }
     });
 
     // Pick a clean non-overlapping anchor cell (`at`)
@@ -5115,15 +5274,103 @@ fn ensure_post_turn_consistency(
     }
 }
 
-/// Read the live command catalog over the in-process control channel (every engine command plus the
-/// desktop's UI-only commands). Returns an empty list when the UI thread cannot answer; callers then
-/// fall back to the command id the model supplied.
+/// Read the live command catalog once and cache it in memory so repeated tool calls, command
+/// resolution and prompt builders cost zero cross-thread round-trips.
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch_command_catalog(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context) -> Vec<crate::ai_tools::CommandInfo> {
+    static CATALOG_CACHE: std::sync::OnceLock<Vec<crate::ai_tools::CommandInfo>> = std::sync::OnceLock::new();
+    if let Some(cached) = CATALOG_CACHE.get() {
+        return cached.clone();
+    }
     match call_control(control_tx, ctx, "engine.commands", json!({})) {
-        Ok(value) => crate::ai_tools::parse_catalog(&value),
+        Ok(value) => {
+            let parsed = crate::ai_tools::parse_catalog(&value);
+            if !parsed.is_empty() {
+                let _ = CATALOG_CACHE.set(parsed.clone());
+            }
+            parsed
+        }
         Err(_) => Vec::new(),
     }
+}
+
+/// Resolve semantic range tokens (`""`, `"table"`, `"header"`, `"totals"`) against the active sheet
+/// so SLMs and LLMs do not need to guess cell coordinates.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_semantic_range(
+    control_tx: &Option<Sender<ControlRequest>>,
+    ctx: &egui::Context,
+    raw: Option<&str>,
+    exclude_totals: bool,
+) -> Option<String> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if !trimmed.is_empty()
+        && !matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "auto" | "table" | "used" | "active" | "selection" | "header" | "headers" | "total" | "totals"
+        )
+    {
+        return Some(trimmed.to_string());
+    }
+    let snap = detect_sheet_tables(control_tx, ctx)?;
+    let keyword = trimmed.to_ascii_lowercase();
+    if let Some(table) = snap.tables.first() {
+        let start_col = col_to_letters(table.full_range.start.col);
+        let end_col = col_to_letters(table.full_range.end.col);
+        match keyword.as_str() {
+            "header" | "headers" => {
+                let hr = table.header_row.unwrap_or(table.full_range.start.row) + 1;
+                return Some(format!("{start_col}{hr}:{end_col}{hr}"));
+            }
+            "total" | "totals" => {
+                let tr = table.totals_row.unwrap_or(table.full_range.end.row) + 1;
+                return Some(format!("{start_col}{tr}:{end_col}{tr}"));
+            }
+            "selection" if snap.selection.contains(':') => return Some(snap.selection),
+            _ => {}
+        }
+        if keyword.is_empty() && snap.selection.contains(':') {
+            return Some(snap.selection);
+        }
+        let top_r = table.header_row.unwrap_or(table.data_start_row) + 1;
+        let bot_r = if exclude_totals { table.data_end_row + 1 } else { table.full_range.end.row + 1 };
+        return Some(format!("{start_col}{top_r}:{end_col}{bot_r}"));
+    }
+    snap.used_range.map(|u| u.a1())
+}
+
+/// Resolve a model-supplied column identifier (either a column letter `"C"` or a header name like
+/// `"Total"` / `"Harga"` / `"Price"`) to a column letter on the active table.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_column_identifier(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context, raw_col: &str) -> String {
+    let trimmed = raw_col.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.len() <= 3 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+        // Check if a header actually has that exact short name (e.g. "ID" or "Qty"); otherwise keep column letters uppercase.
+        if let Some(snap) = detect_sheet_tables(control_tx, ctx)
+            && let Some(table) = snap.tables.first()
+            && let Some(hit) = table.columns.iter().find(|c| c.header.eq_ignore_ascii_case(trimmed))
+        {
+            return hit.letter.clone();
+        }
+        return trimmed.to_ascii_uppercase();
+    }
+    if let Some(snap) = detect_sheet_tables(control_tx, ctx)
+        && let Some(table) = snap.tables.first()
+    {
+        if let Some(exact) = table.columns.iter().find(|c| c.header.eq_ignore_ascii_case(trimmed)) {
+            return exact.letter.clone();
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if let Some(partial) =
+            table.columns.iter().find(|c| c.header.to_ascii_lowercase().contains(&low) || low.contains(&c.header.to_ascii_lowercase()))
+        {
+            return partial.letter.clone();
+        }
+    }
+    trimmed.to_string()
 }
 
 /// Resolve the command a model asked for, turning unknown or known-unimplemented ids into messages
@@ -5205,12 +5452,31 @@ fn execute_mcp_tool(
             exec("cell.set", args.clone())
         }
         "get_cell" => exec("cell.get", args.clone()),
-        "create_table" => exec("insert.table", args.clone()),
+        "create_table" => {
+            let mut p = args.clone();
+            if p.get("range").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty()
+                && let Some(resolved_r) = resolve_semantic_range(control_tx, ctx, None, false)
+                && let Some(obj) = p.as_object_mut()
+            {
+                obj.insert("range".into(), json!(resolved_r));
+            }
+            exec("insert.table", p)
+        }
         "insert_chart" => {
             if turn_ctx.full_tool_access {
-                // Run the real command with the model's own type/anchor/title: no hidden chart
-                // substitution, no deleting the sheet's existing charts.
-                let p = crate::ai_tools::merge_command_params(a);
+                let mut p = crate::ai_tools::merge_command_params(a);
+                let missing_range = p.get("range").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty();
+                if missing_range {
+                    // Range omitted (zero-coordinate-bias call): auto-bind the active table's category + numeric columns!
+                    return smart_insert_chart(control_tx, ctx, args, turn_ctx);
+                }
+                if p.get("at").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty()
+                    && let Some(snap) = detect_sheet_tables(control_tx, ctx)
+                    && let Some(table) = snap.tables.first()
+                    && let Some(obj) = p.as_object_mut()
+                {
+                    obj.insert("at".into(), json!(dashboard_chart_anchor(table, snap.existing_charts.len())));
+                }
                 exec("insert.chart", p).map_err(|e| format!("command `insert.chart` failed: {e}"))
             } else {
                 smart_insert_chart(control_tx, ctx, args, turn_ctx)
@@ -5242,39 +5508,41 @@ fn execute_mcp_tool(
             exec("formulas.evaluate", p)
         }
         "format_range" => {
-            let range = a.get("range").and_then(Value::as_str).ok_or("missing `range`")?;
+            let range = resolve_semantic_range(control_tx, ctx, a.get("range").and_then(Value::as_str), false)
+                .ok_or("missing `range` and active sheet is empty")?;
             let r = json!(range);
+            let mut batch: Vec<Value> = Vec::new();
             let mut applied = Vec::new();
             if let Some(v) = a.get("bold").and_then(Value::as_bool) {
-                exec("home.bold", json!({"range": r, "on": v}))?;
+                batch.push(json!({"command": "home.bold", "params": {"range": r, "on": v}}));
                 applied.push("bold");
             }
             if let Some(v) = a.get("italic").and_then(Value::as_bool) {
-                exec("home.italic", json!({"range": r, "on": v}))?;
+                batch.push(json!({"command": "home.italic", "params": {"range": r, "on": v}}));
                 applied.push("italic");
             }
             if let Some(v) = a.get("underline").and_then(Value::as_bool) {
-                exec("home.underline", json!({"range": r, "on": v}))?;
+                batch.push(json!({"command": "home.underline", "params": {"range": r, "on": v}}));
                 applied.push("underline");
             }
             if let Some(v) = a.get("fontName").and_then(Value::as_str) {
-                exec("home.fontName", json!({"range": r, "name": v}))?;
+                batch.push(json!({"command": "home.fontName", "params": {"range": r, "name": v}}));
                 applied.push("fontName");
             }
             if let Some(v) = a.get("fontSize").and_then(Value::as_f64) {
-                exec("home.fontSize", json!({"range": r, "size": v}))?;
+                batch.push(json!({"command": "home.fontSize", "params": {"range": r, "size": v}}));
                 applied.push("fontSize");
             }
             if let Some(v) = a.get("fontColor").and_then(Value::as_str) {
-                exec("home.fontColor", json!({"range": r, "color": v}))?;
+                batch.push(json!({"command": "home.fontColor", "params": {"range": r, "color": v}}));
                 applied.push("fontColor");
             }
             if let Some(v) = a.get("fillColor").and_then(Value::as_str) {
-                exec("home.fillColor", json!({"range": r, "color": v}))?;
+                batch.push(json!({"command": "home.fillColor", "params": {"range": r, "color": v}}));
                 applied.push("fillColor");
             }
             if let Some(v) = a.get("numberFormat").and_then(Value::as_str) {
-                exec("home.numberFormat", json!({"range": r, "format": v}))?;
+                batch.push(json!({"command": "home.numberFormat", "params": {"range": r, "format": v}}));
                 applied.push("numberFormat");
             }
             if let Some(v) = a.get("horizontalAlign").and_then(Value::as_str) {
@@ -5284,12 +5552,26 @@ fn execute_mcp_tool(
                     "right" => "home.alignRight",
                     _ => "home.justify",
                 };
-                exec(id, json!({"range": r}))?;
+                batch.push(json!({"command": id, "params": {"range": r}}));
                 applied.push("horizontalAlign");
             }
             if let Some(v) = a.get("wrapText").and_then(Value::as_bool) {
-                exec("home.wrapText", json!({"range": r, "on": v}))?;
+                batch.push(json!({"command": "home.wrapText", "params": {"range": r, "on": v}}));
                 applied.push("wrapText");
+            }
+            if let Some(b_val) = a.get("borders") {
+                if let Some(preset) = b_val.as_str() {
+                    batch.push(json!({"command": "home.borders", "params": {"range": r, "preset": preset}}));
+                    applied.push("borders");
+                } else if let Some(b_obj) = b_val.as_object() {
+                    let mut bp = b_obj.clone();
+                    bp.insert("range".into(), r.clone());
+                    batch.push(json!({"command": "home.borders", "params": bp}));
+                    applied.push("borders");
+                }
+            }
+            if !batch.is_empty() {
+                call_control(control_tx, ctx, "ai.batch_execute", json!({"commands": batch, "label": "Format Range", "stop_on_error": true}))?;
             }
             Ok(json!({"range": range, "applied": applied}))
         }
@@ -5346,10 +5628,11 @@ fn execute_mcp_tool(
             }
             let catalog = fetch_command_catalog(control_tx, ctx);
             let stop_on_error = a.get("stopOnError").and_then(Value::as_bool).unwrap_or(false);
-            let mut results: Vec<Value> = Vec::with_capacity(items.len());
+            let mut prepared: Vec<Value> = Vec::with_capacity(items.len());
+            let mut pre_errors: Vec<(usize, Value)> = Vec::new();
             for (index, item) in items.iter().enumerate() {
                 let Some(obj) = item.as_object() else {
-                    results.push(json!({"index": index, "ok": false, "error": "entry is not an object"}));
+                    pre_errors.push((index, json!({"index": index, "ok": false, "error": "entry is not an object"})));
                     if stop_on_error {
                         break;
                     }
@@ -5362,7 +5645,7 @@ fn execute_mcp_tool(
                     match crate::ai_tools::resolve_command_id(&catalog, raw) {
                         Ok(id) => id,
                         Err(e) => {
-                            results.push(json!({"index": index, "command": raw, "ok": false, "error": e}));
+                            pre_errors.push((index, json!({"index": index, "command": raw, "ok": false, "error": e})));
                             if stop_on_error {
                                 break;
                             }
@@ -5371,14 +5654,18 @@ fn execute_mcp_tool(
                     }
                 };
                 let params = crate::ai_tools::merge_command_params(obj);
-                match exec(&resolved, params) {
-                    Ok(v) => results.push(json!({"index": index, "command": resolved, "ok": true, "result": v})),
-                    Err(e) => {
-                        results.push(json!({"index": index, "command": resolved, "ok": false, "error": e}));
-                        if stop_on_error {
-                            break;
-                        }
-                    }
+                prepared.push(json!({"command": resolved, "params": params}));
+            }
+            let mut results: Vec<Value> = pre_errors.into_iter().map(|(_, v)| v).collect();
+            if !prepared.is_empty() {
+                let batch_out = call_control(
+                    control_tx,
+                    ctx,
+                    "ai.batch_execute",
+                    json!({"commands": prepared, "stop_on_error": stop_on_error, "label": "AI Batch"}),
+                )?;
+                if let Some(arr) = batch_out.get("results").and_then(Value::as_array) {
+                    results.extend(arr.iter().cloned());
                 }
             }
             let failed = results.iter().filter(|r| r.get("ok").and_then(Value::as_bool) != Some(true)).count();
@@ -5408,22 +5695,56 @@ fn execute_mcp_tool(
         }
         "sort_range" => {
             let mut p = json!({});
-            if let Some(range) = a.get("range").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-                p["range"] = json!(range);
+            let resolved_range = resolve_semantic_range(control_tx, ctx, a.get("range").and_then(Value::as_str), true);
+            if let Some(r_str) = resolved_range {
+                p["range"] = json!(r_str);
             }
-            if let Some(keys) = a.get("keys") {
-                p["keys"] = keys.clone();
-                if let Some(header) = a.get("header") {
-                    p["header"] = header.clone();
-                }
+            if let Some(keys) = a.get("keys").and_then(Value::as_array) {
+                let mapped_keys: Vec<Value> = keys
+                    .iter()
+                    .map(|k| {
+                        if let Some(obj) = k.as_object() {
+                            let mut copy = obj.clone();
+                            if let Some(col_str) = obj.get("column").and_then(Value::as_str) {
+                                copy.insert("column".into(), json!(resolve_column_identifier(control_tx, ctx, col_str)));
+                            }
+                            Value::Object(copy)
+                        } else if let Some(s) = k.as_str() {
+                            json!(resolve_column_identifier(control_tx, ctx, s))
+                        } else {
+                            k.clone()
+                        }
+                    })
+                    .collect();
+                p["keys"] = Value::Array(mapped_keys);
+                p["header"] = json!(a.get("header").and_then(Value::as_bool).unwrap_or(true));
                 return exec("data.sort", p);
             }
-            if let Some(column) = a.get("column") {
+            if let Some(col_str) = a.get("column").and_then(Value::as_str) {
+                p["column"] = json!(resolve_column_identifier(control_tx, ctx, col_str));
+            } else if let Some(column) = a.get("column") {
                 p["column"] = column.clone();
             }
             let descending = a.get("order").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case("desc"));
             let command = if descending { "data.sortDescending" } else { "data.sortAscending" };
             exec(command, p)
+        }
+        "filter_range" | "filter" => {
+            let mut p = json!({});
+            if let Some(r_str) = resolve_semantic_range(control_tx, ctx, a.get("range").and_then(Value::as_str), false) {
+                p["range"] = json!(r_str);
+            }
+            if let Some(col_str) = a.get("column").and_then(Value::as_str) {
+                p["column"] = json!(resolve_column_identifier(control_tx, ctx, col_str));
+            } else if let Some(col_v) = a.get("column") {
+                p["column"] = col_v.clone();
+            }
+            for key in ["values", "custom", "top", "blanks", "clear"] {
+                if let Some(val) = a.get(key) {
+                    p[key] = val.clone();
+                }
+            }
+            exec("data.filterBy", p)
         }
         "undo" => {
             let steps = a.get("steps").cloned().unwrap_or(json!(1));
@@ -5463,27 +5784,49 @@ fn execute_mcp_tool(
 // row heights, alignment, indent, number formats and functional horizontal borders.
 // ============================================================================
 
-/// Small command executor that records layout errors instead of failing the whole tool.
+/// Batched layout command executor: buffers engine commands and dispatches them in a single UI
+/// frame (`ai.batch_execute`) inside one Undo group instead of 50+ per-command frame round-trips.
 #[cfg(not(target_arch = "wasm32"))]
 struct LayoutExec<'a> {
     control_tx: &'a Option<Sender<ControlRequest>>,
     ctx: &'a egui::Context,
+    pending: Vec<Value>,
     errors: Vec<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<'a> LayoutExec<'a> {
     fn new(control_tx: &'a Option<Sender<ControlRequest>>, ctx: &'a egui::Context) -> Self {
-        Self { control_tx, ctx, errors: Vec::new() }
+        Self { control_tx, ctx, pending: Vec::new(), errors: Vec::new() }
     }
 
     fn run(&mut self, command: &str, params: Value) {
-        if let Err(error) = call_control(self.control_tx, self.ctx, "engine.execute", json!({"command": command, "params": params})) {
-            self.errors.push(format!("{command}: {error}"));
+        self.pending.push(json!({"command": command, "params": params}));
+    }
+
+    fn flush(&mut self, label: &str) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut self.pending);
+        match call_control(self.control_tx, self.ctx, "ai.batch_execute", json!({"commands": batch, "label": label})) {
+            Ok(reply) => {
+                if let Some(arr) = reply.get("results").and_then(Value::as_array) {
+                    for r in arr {
+                        if r.get("ok").and_then(Value::as_bool) != Some(true) {
+                            let cmd = r.get("command").and_then(Value::as_str).unwrap_or("cmd");
+                            let err = r.get("error").and_then(Value::as_str).unwrap_or("failed");
+                            self.errors.push(format!("{cmd}: {err}"));
+                        }
+                    }
+                }
+            }
+            Err(error) => self.errors.push(error),
         }
     }
 
     fn read(&mut self, range: &str) -> Vec<Vec<Value>> {
+        self.flush("AI Layout");
         match call_control(self.control_tx, self.ctx, "sheet.read", json!({"range": range})) {
             Ok(reply) => reply
                 .get("values")
@@ -5716,9 +6059,13 @@ fn create_report_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::C
     let last_col = crate::ai_tools::column_letters(ncols as u32 - 1);
 
     let mut exec = LayoutExec::new(control_tx, ctx);
+    let has_title = !title.is_empty();
+    let has_subtitle = !subtitle.is_empty();
+    let top_rows = if has_title || has_subtitle { 1 + has_title as u32 + has_subtitle as u32 } else { 0 };
     let padded_header: Vec<Value> = (0..ncols).map(|col| headers.get(col).map(|h| Value::String(h.clone())).unwrap_or(Value::Null)).collect();
-    let padded_rows: Vec<Vec<Value>> =
+    let raw_padded_rows: Vec<Vec<Value>> =
         rows_in.iter().map(|data| (0..ncols).map(|col| data.get(col).cloned().unwrap_or(Value::Null)).collect()).collect();
+    let padded_rows = crate::ai_tools::normalize_report_rows_formulas(&raw_padded_rows, top_rows);
 
     // 1) Values first: header + data rows are written contiguously from A1. Formulas are computed
     //    before the final layout pass so widths use the real display values.
@@ -5738,9 +6085,6 @@ fn create_report_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::C
 
     // 3) Title block above the table: title row, subtitle row and exactly one blank 10pt spacer
     //    before the header row. Inserting rows here keeps every formula reference correct.
-    let has_title = !title.is_empty();
-    let has_subtitle = !subtitle.is_empty();
-    let top_rows = if has_title || has_subtitle { 1 + has_title as u32 + has_subtitle as u32 } else { 0 };
     if top_rows > 0 {
         exec.insert_rows(1, top_rows);
     }
@@ -5814,6 +6158,7 @@ fn create_report_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::C
             json!({"range": ranges.join(","), "type": chart_type, "title": chart_title, "at": anchor, "width": 520, "height": 320}),
         );
     }
+    exec.flush("Create Report");
 
     Ok(json!({
         "ok": exec.errors.is_empty(),
@@ -5940,6 +6285,7 @@ fn layout_sheet_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Co
         .map(|col| values.get((header_row - start_row) as usize).and_then(|row| row.get(col)).and_then(Value::as_str).unwrap_or("").to_string())
         .collect();
     let kinds = apply_table_layout(&mut exec, &headers, &data_rows, header_row, ncols);
+    exec.flush("Layout Sheet");
 
     Ok(json!({
         "ok": exec.errors.is_empty(),
@@ -6001,51 +6347,61 @@ fn run_api_agent_loop(
         let _ = call_control(&control_tx, ctx, "ai.capture_blueprint", json!({}));
     }
 
-    let live_wb_context = build_live_workbook_context(&control_tx, ctx);
-    let local_note = if is_local {
-        // Local models have less context and weaker tool calling: tell them explicitly that the
-        // context below is complete and that they must act through tools, one step at a time.
-        "LOCAL MODEL NOTE: the live workbook context and command catalog below are complete for the active sheet. Read them before acting, use tools for every change, and take one step at a time.\n\n"
+    let is_slm = crate::ai_tools::is_slm_model(is_local, model);
+    let (live_wb_context, sheet_is_empty, has_tables) = build_adaptive_workbook_context(&control_tx, ctx, is_slm);
+    let (_intent, intent_guidance) = crate::ai_tools::analyze_user_intent(&last_user_prompt, sheet_is_empty, has_tables);
+
+    let local_note = if is_slm {
+        "FAST SLM MODE: Use one focused tool call when possible. Omit `range` to target the active table/selection, use column header names for sort/filter, and use `=` formulas for totals/calculations.\n\n"
     } else {
         ""
     };
     let access_section = if full_tool_access {
-        let catalog_text = if include_command_catalog {
-            let catalog = fetch_command_catalog(&control_tx, ctx);
-            // Light prompts: local models get only the compact catalog (the ground rules carry the
-            // task protocol); cloud/terminal agents get the concise guide + recipes + catalog.
-            crate::ai_tools::catalog_prompt(&catalog, if is_local { 5000 } else { 12000 })
+        let catalog = if include_command_catalog { fetch_command_catalog(&control_tx, ctx) } else { Vec::new() };
+        let relevant = crate::ai_tools::relevant_commands_prompt(&catalog, &last_user_prompt, if is_slm { 14 } else { 18 });
+        if is_slm {
+            if !relevant.is_empty() {
+                relevant
+            } else if include_command_catalog {
+                crate::ai_tools::catalog_prompt(&catalog, 2200)
+            } else {
+                String::new()
+            }
         } else {
-            String::new()
-        };
-        if is_local { catalog_text } else { format!("{}\n\n{}\n\n{catalog_text}", crate::ai_tools::FEATURE_GUIDE, crate::ai_tools::CHEAT_SHEET) }
+            let catalog_text = if include_command_catalog { crate::ai_tools::catalog_prompt(&catalog, 8000) } else { String::new() };
+            format!("{}\n\n{}\n\n{relevant}\n{catalog_text}", crate::ai_tools::FEATURE_GUIDE, crate::ai_tools::CHEAT_SHEET)
+        }
     } else {
         String::new()
     };
-    let full_system_prompt = format!("{}\n\n{SYSTEM_PROMPT}\n\n{local_note}{access_section}\n\n{live_wb_context}", crate::ai_tools::GROUND_RULES);
+    let full_system_prompt =
+        format!("{}\n\n{SYSTEM_PROMPT}\n\n{intent_guidance}\n\n{local_note}{access_section}\n\n{live_wb_context}", crate::ai_tools::GROUND_RULES);
 
     let mut messages = vec![json!({"role": "system", "content": full_system_prompt})];
     for (role, content) in history {
         messages.push(json!({"role": role, "content": content}));
     }
 
-    let tools = crate::ai_tools::openai_tools(full_tool_access, allow_ui_tools);
-    let max_steps = if full_tool_access { 24 } else { 12 };
+    let tools =
+        if is_slm && !allow_ui_tools { crate::ai_tools::openai_tools_slm() } else { crate::ai_tools::openai_tools(full_tool_access, allow_ui_tools) };
+    let max_steps = if is_slm {
+        10
+    } else if full_tool_access {
+        24
+    } else {
+        12
+    };
+    let tool_output_cap = if is_slm { 4000 } else { 12000 };
     let mut replied = false;
     let endpoint = if provider == ApiProvider::Anthropic { format!("{base_url}/messages") } else { format!("{base_url}/chat/completions") };
     let mut use_native_tools = true;
 
-    for _step in 0..max_steps {
+    for step in 0..max_steps {
         if cancel.load(Ordering::SeqCst) {
             return;
         }
-        if is_local {
-            if !check_endpoint_reachable(base_url) {
-                let _ = tx.send(WorkerEvent::ConnectionLost { mode, reason: "Local Ollama server stopped / unreachable".into() });
-                return;
-            }
-        } else if !check_internet_online(Some(base_url)) {
-            let _ = tx.send(WorkerEvent::ConnectionLost { mode, reason: "No internet connection".into() });
+        if is_local && step == 0 && !check_endpoint_reachable(base_url) {
+            let _ = tx.send(WorkerEvent::ConnectionLost { mode, reason: "Local Ollama server stopped / unreachable".into() });
             return;
         }
 
@@ -6081,11 +6437,27 @@ fn run_api_agent_loop(
                 })
             }
         } else if use_native_tools {
+            if is_local {
+                json!({
+                    "model": model,
+                    "messages": messages,
+                    "tools": tools,
+                    "tool_choice": "auto",
+                    "temperature": 0.15
+                })
+            } else {
+                json!({
+                    "model": model,
+                    "messages": messages,
+                    "tools": tools,
+                    "tool_choice": "auto"
+                })
+            }
+        } else if is_local {
             json!({
                 "model": model,
                 "messages": messages,
-                "tools": tools,
-                "tool_choice": "auto"
+                "temperature": 0.15
             })
         } else {
             json!({
@@ -6100,8 +6472,7 @@ fn run_api_agent_loop(
                 let lower = e.to_ascii_lowercase();
                 if use_native_tools && (lower.contains("tool") || lower.contains("function") || lower.contains("schema")) {
                     // The provider rejected the request because of the tool schema: retry once
-                    // without native tools and let the `<gridcraft_tool>` text protocol carry the
-                    // calls (common with older Ollama builds and some free API models).
+                    // without native tools and let the text tool protocol carry the calls.
                     use_native_tools = false;
                     continue;
                 }
@@ -6120,9 +6491,6 @@ fn run_api_agent_loop(
 
         if let Some(err) = resp.get("error") {
             let msg = err.get("message").and_then(Value::as_str).or_else(|| err.as_str()).unwrap_or("API error");
-            // If the selected model doesn't support native function calling (common on some local
-            // Ollama or free OpenRouter models), retry immediately without `tools` and use the
-            // `<gridcraft_tool>` tag extraction instead.
             let lower = msg.to_ascii_lowercase();
             if use_native_tools && (lower.contains("tool") || lower.contains("function") || lower.contains("schema") || lower.contains("unsupported"))
             {
@@ -6140,11 +6508,39 @@ fn run_api_agent_loop(
             let tool_calls = msg.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
 
             if tool_calls.is_empty() {
-                let clean = if content_text.contains("<gridcraft_tool>") {
-                    extract_and_run_gridcraft_tools(&content_text, &control_tx, tx, ctx, cancel, &mut turn_ctx)
-                } else {
-                    content_text
-                };
+                let (extracted_calls, clean_text) = crate::ai_tools::extract_tool_invocations(&content_text);
+                if !extracted_calls.is_empty() {
+                    let (result_lines, needs_followup, summaries) =
+                        run_extracted_tool_calls(&extracted_calls, &control_tx, tx, ctx, cancel, &mut turn_ctx, tool_output_cap);
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if needs_followup && step + 1 < max_steps {
+                        messages.push(msg.clone());
+                        messages.push(json!({
+                            "role": "user",
+                            "content": format!("Tool results:\n{}\nContinue if more work is needed, or reply concisely in plain text.", result_lines.join("\n"))
+                        }));
+                        continue;
+                    }
+                    if !turn_ctx.full_tool_access {
+                        ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
+                    }
+                    if !turn_ctx.tool_errors.is_empty() && turn_ctx.tool_success_count == 0 {
+                        let _ = tx.send(WorkerEvent::Error(turn_ctx.tool_errors.join("; ")));
+                        return;
+                    }
+                    let reply = if !clean_text.is_empty() {
+                        clean_text
+                    } else if !summaries.is_empty() {
+                        summaries.join(" ")
+                    } else {
+                        "Done.".into()
+                    };
+                    let _ = tx.send(WorkerEvent::AssistantReply(reply));
+                    return;
+                }
+
                 if !turn_ctx.full_tool_access {
                     ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
                 }
@@ -6152,11 +6548,7 @@ fn run_api_agent_loop(
                     let _ = tx.send(WorkerEvent::Error(turn_ctx.tool_errors.join("; ")));
                     return;
                 }
-                if !clean.is_empty() {
-                    let _ = tx.send(WorkerEvent::AssistantReply(clean));
-                } else {
-                    let _ = tx.send(WorkerEvent::AssistantReply("Done.".into()));
-                }
+                let _ = tx.send(WorkerEvent::AssistantReply(if clean_text.is_empty() { "Done.".into() } else { clean_text }));
                 return;
             }
 
@@ -6176,17 +6568,18 @@ fn run_api_agent_loop(
                     return;
                 }
                 let call_id = tc.get("id").and_then(Value::as_str).unwrap_or("call_1").to_string();
-                let fn_name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+                let raw_fn_name = tc["function"]["name"].as_str().unwrap_or("").to_string();
                 let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
                 let parsed_args = match &tc["function"]["arguments"] {
                     Value::Object(_) => Some(tc["function"]["arguments"].clone()),
-                    _ => serde_json::from_str::<Value>(raw_args).ok().filter(Value::is_object),
+                    _ => serde_json::from_str::<Value>(raw_args).ok().filter(Value::is_object).or_else(|| {
+                        let repaired = crate::ai_tools::repair_json_trailing_commas(raw_args);
+                        serde_json::from_str::<Value>(&repaired).ok().filter(Value::is_object)
+                    }),
                 };
                 let Some(parsed_args) = parsed_args else {
-                    // Never run a command with guessed/empty params: that can clear or reformat the
-                    // wrong cells. Report the malformed arguments so the model can correct itself.
                     let err = format!(
-                        "tool `{fn_name}` was not run: `arguments` was not a JSON object ({}).",
+                        "tool `{raw_fn_name}` was not run: `arguments` was not a JSON object ({}).",
                         raw_args.chars().take(160).collect::<String>()
                     );
                     turn_ctx.tool_errors.push(err.clone());
@@ -6195,20 +6588,26 @@ fn run_api_agent_loop(
                         "tool_call_id": call_id,
                         "content": json!({"error": err}).to_string()
                     }));
-                    let _ = tx.send(WorkerEvent::ToolDone { name: fn_name, summary: format!("Failed: {err}"), is_error: true });
+                    let _ = tx.send(WorkerEvent::ToolDone { name: raw_fn_name, summary: format!("Failed: {err}"), is_error: true });
                     ctx.request_repaint();
                     continue;
                 };
 
-                let _ = tx.send(WorkerEvent::ToolStart { name: fn_name.clone(), args: humanize_tool_start(&fn_name, &parsed_args) });
+                let (fn_name, norm_args) = crate::ai_tools::normalize_tool_call_value(&json!({
+                    "name": raw_fn_name,
+                    "arguments": parsed_args
+                }))
+                .unwrap_or((raw_fn_name, parsed_args));
+
+                let _ = tx.send(WorkerEvent::ToolStart { name: fn_name.clone(), args: humanize_tool_start(&fn_name, &norm_args) });
                 ctx.request_repaint();
 
-                let result = execute_mcp_tool(&control_tx, ctx, &fn_name, &parsed_args, &mut turn_ctx);
+                let result = execute_mcp_tool(&control_tx, ctx, &fn_name, &norm_args, &mut turn_ctx);
                 let (tool_output, is_err, summary) = match result {
                     Ok(v) => {
                         turn_ctx.tool_success_count += 1;
-                        let s = crate::ai_tools::truncate_tool_output(&serde_json::to_string(&v).unwrap_or_default(), 12000);
-                        let human = humanize_tool_done(&fn_name, &parsed_args, &v);
+                        let s = crate::ai_tools::truncate_tool_output(&serde_json::to_string(&v).unwrap_or_default(), tool_output_cap);
+                        let human = humanize_tool_done(&fn_name, &norm_args, &v);
                         (s, false, human)
                     }
                     Err(e) => {
@@ -6258,8 +6657,11 @@ fn run_api_agent_loop(
                 return;
             }
             if !combined.is_empty() {
-                replied = true;
-                let _ = tx.send(WorkerEvent::AssistantReply(combined));
+                let clean_combined = crate::ai_tools::strip_think_blocks(&combined);
+                if !clean_combined.is_empty() {
+                    replied = true;
+                    let _ = tx.send(WorkerEvent::AssistantReply(clean_combined));
+                }
             }
             messages.push(json!({"role": "assistant", "content": blocks}));
             let mut tool_results = Vec::new();
@@ -6268,15 +6670,20 @@ fn run_api_agent_loop(
                     return;
                 }
                 let id = tu.get("id").and_then(Value::as_str).unwrap_or("tu_1").to_string();
-                let fn_name = tu.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                let input = tu.get("input").cloned().unwrap_or_else(|| json!({}));
+                let raw_fn_name = tu.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let raw_input = tu.get("input").cloned().unwrap_or_else(|| json!({}));
+                let (fn_name, input) = crate::ai_tools::normalize_tool_call_value(&json!({
+                    "name": raw_fn_name,
+                    "arguments": raw_input
+                }))
+                .unwrap_or((raw_fn_name, raw_input));
                 let _ = tx.send(WorkerEvent::ToolStart { name: fn_name.clone(), args: humanize_tool_start(&fn_name, &input) });
                 ctx.request_repaint();
                 let res = execute_mcp_tool(&control_tx, ctx, &fn_name, &input, &mut turn_ctx);
                 let (out_str, is_err, summary) = match res {
                     Ok(v) => {
                         turn_ctx.tool_success_count += 1;
-                        let s = crate::ai_tools::truncate_tool_output(&serde_json::to_string(&v).unwrap_or_default(), 12000);
+                        let s = crate::ai_tools::truncate_tool_output(&serde_json::to_string(&v).unwrap_or_default(), tool_output_cap);
                         let human = humanize_tool_done(&fn_name, &input, &v);
                         (s, false, human)
                     }
@@ -6309,6 +6716,56 @@ fn run_api_agent_loop(
         )));
         ctx.request_repaint();
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_read_or_discovery_tool(name: &str) -> bool {
+    matches!(name, "read_range" | "inspect_workbook" | "get_cell" | "list_commands" | "describe_command" | "list_functions" | "evaluate_formula")
+}
+
+/// Execute pre-extracted text tool calls (from `<gridcraft_tool>`, `<tool_call>`, or JSON blocks)
+/// and return `(serialized_results, needs_followup_turn, human_summaries)`.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_extracted_tool_calls(
+    calls: &[(String, Value)],
+    control_tx: &Option<Sender<ControlRequest>>,
+    tx: &Sender<WorkerEvent>,
+    ctx: &egui::Context,
+    cancel: &AtomicBool,
+    turn_ctx: &mut TurnContext,
+    output_cap: usize,
+) -> (Vec<String>, bool, Vec<String>) {
+    let mut results = Vec::new();
+    let mut summaries = Vec::new();
+    let mut needs_followup = false;
+    for (name, t_args) in calls {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        let _ = tx.send(WorkerEvent::ToolStart { name: name.clone(), args: humanize_tool_start(name, t_args) });
+        ctx.request_repaint();
+        match execute_mcp_tool(control_tx, ctx, name, t_args, turn_ctx) {
+            Ok(v) => {
+                turn_ctx.tool_success_count += 1;
+                let human = humanize_tool_done(name, t_args, &v);
+                if is_read_or_discovery_tool(name) {
+                    needs_followup = true;
+                }
+                let raw_json = crate::ai_tools::truncate_tool_output(&serde_json::to_string(&v).unwrap_or_default(), output_cap);
+                results.push(format!("- {name}: {raw_json}"));
+                summaries.push(human.clone());
+                let _ = tx.send(WorkerEvent::ToolDone { name: name.clone(), summary: human, is_error: false });
+            }
+            Err(e) => {
+                turn_ctx.tool_errors.push(e.clone());
+                needs_followup = true;
+                results.push(format!("- {name} ERROR: {e}"));
+                let _ = tx.send(WorkerEvent::ToolDone { name: name.clone(), summary: format!("Failed: {e}"), is_error: true });
+            }
+        }
+        ctx.request_repaint();
+    }
+    (results, needs_followup, summaries)
 }
 
 // ============================================================================
@@ -6348,7 +6805,7 @@ fn cli_agent_args(cli_agent: CliAgent, cli_model: &str, prompt: &str) -> (Vec<St
                 "-c".into(),
                 "mcp_servers={}".into(),
                 "-c".into(),
-                "model_reasoning_effort=\"medium\"".into(),
+                "model_reasoning_effort=\"low\"".into(),
                 "--skip-git-repo-check".into(),
             ];
             if !cli_model.is_empty() && cli_model != "default" {
@@ -6362,12 +6819,13 @@ fn cli_agent_args(cli_agent: CliAgent, cli_model: &str, prompt: &str) -> (Vec<St
     }
 }
 
-/// Build the Terminal agent prompt. With full access the prompt carries the same command catalog,
-/// recipes and tool list as the cloud/API path, because a Terminal CLI agent cannot call back into
-/// GridCraft mid-turn: everything it needs to succeed has to arrive in this one prompt.
+/// Build a focused Terminal agent prompt: carries intent guidance, relevant command docs, compact
+/// catalog, and live sheet context so single-shot CLI agents execute fast and accurately without
+/// positional cell bias.
 #[cfg(not(target_arch = "wasm32"))]
 fn build_terminal_prompt(
     live_wb_context: &str,
+    intent_guidance: &str,
     port_note: &str,
     user_prompt: &str,
     full_tool_access: bool,
@@ -6380,21 +6838,21 @@ fn build_terminal_prompt(
     prompt.push_str(crate::ai_tools::GROUND_RULES);
     prompt.push('\n');
     prompt.push_str("You are the built-in AI Agent controlling a live GridCraft spreadsheet.\n");
-    prompt.push_str(
-        "IMPORTANT: Do NOT run any shell, bash, file, or directory commands! Do NOT inspect the filesystem. Respond immediately in text!\n",
-    );
-    prompt.push_str(
-        "RESPONSE STYLE: Keep your text reply VERY SHORT, CONCISE, and TIDY (1 to 3 short sentences or bullet lines using `•`). NEVER use asterisk (`*` or `**`) characters in your reply!\n\n",
-    );
+    prompt.push_str("IMPORTANT: Do NOT run shell, bash, file, or directory tools. Respond immediately in text with `<gridcraft_tool>` tags.\n");
+    prompt.push_str("RESPONSE STYLE: Plain text, 1-3 short lines, no `*` or `**` asterisks.\n\n");
+    prompt.push_str(intent_guidance);
+    prompt.push_str("\n\n");
     if full_tool_access {
-        prompt.push_str("You have FULL access to every GridCraft feature through tool calls.\n\n");
-        prompt.push_str(crate::ai_tools::FEATURE_GUIDE);
-        prompt.push_str("\n\n");
         prompt.push_str(crate::ai_tools::CHEAT_SHEET);
         prompt.push_str("\n\n");
         if include_command_catalog {
             let catalog = fetch_command_catalog(control_tx, ctx);
-            prompt.push_str(&crate::ai_tools::catalog_prompt(&catalog, 12000));
+            let relevant = crate::ai_tools::relevant_commands_prompt(&catalog, user_prompt, 20);
+            if !relevant.is_empty() {
+                prompt.push_str(&relevant);
+                prompt.push('\n');
+            }
+            prompt.push_str(&crate::ai_tools::catalog_prompt(&catalog, 4500));
             prompt.push('\n');
         }
     }
@@ -6405,27 +6863,18 @@ fn build_terminal_prompt(
         prompt.push('\n');
     }
     let tools = crate::ai_tools::tool_names(full_tool_access, allow_ui_tools);
-    prompt.push_str(&format!(
-        "Available tools (emit any of them as <gridcraft_tool>{{\"name\":\"<tool>\",\"arguments\":{{...}}}}</gridcraft_tool>): {}\n",
-        tools.join(", ")
-    ));
+    prompt
+        .push_str(&format!("Tools (emit as <gridcraft_tool>{{\"name\":\"<tool>\",\"arguments\":{{...}}}}</gridcraft_tool>): {}\n", tools.join(", ")));
     prompt.push_str(
-        "Examples (valid JSON inside the tags):\n\
-- Write table data: <gridcraft_tool>{\"name\":\"write_range\",\"arguments\":{\"range\":\"A1\",\"values\":[[\"Product\",\"Q1\",\"Q2\"],[\"Laptop\",120,150]]}}</gridcraft_tool>\n",
+        "Semantic tool patterns (omit `range` to target the active table/selection — never guess cell bounds):\n\
+- New report/table: <gridcraft_tool>{\"name\":\"create_report\",\"arguments\":{\"title\":\"Monthly Sales\",\"headers\":[\"Product\",\"Qty\",\"Price\",\"Total\"],\"rows\":[[\"Item A\",10,150,\"=B{row}*C{row}\"],[\"TOTAL\",null,null,\"=SUM(D2:D2)\"]],\"freeze_header\":true}}</gridcraft_tool>\n\
+- Tidy/fix ### widths: <gridcraft_tool>{\"name\":\"layout_sheet\",\"arguments\":{}}</gridcraft_tool>\n\
+- Sort by header name: <gridcraft_tool>{\"name\":\"sort_range\",\"arguments\":{\"column\":\"Total\",\"order\":\"desc\"}}</gridcraft_tool>\n\
+- Filter by header name: <gridcraft_tool>{\"name\":\"filter_range\",\"arguments\":{\"column\":\"Category\",\"values\":[\"Electronics\"]}}</gridcraft_tool>\n\
+- Chart from active table: <gridcraft_tool>{\"name\":\"insert_chart\",\"arguments\":{\"type\":\"column\",\"title\":\"Sales Overview\"}}</gridcraft_tool>\n\
+- Any GridCraft command: <gridcraft_tool>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"view.freezePanes\",\"params\":{}}}</gridcraft_tool>\n\
+- Clear sheet: <gridcraft_tool>{\"name\":\"clear_range\",\"arguments\":{\"all\":true}}</gridcraft_tool>\n\n",
     );
-    prompt.push_str(
-        "- Run ANY GridCraft feature (sort, filter, freeze, pivot, chart, conditional formatting, page setup, print, validation, protection, comment, file save/export, ...): <gridcraft_tool>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"data.sortDescending\",\"params\":{\"range\":\"A1:C10\",\"column\":\"B\"}}}</gridcraft_tool>\n",
-    );
-    prompt.push_str(
-        "- Run several commands: <gridcraft_tool>{\"name\":\"execute_commands\",\"arguments\":{\"commands\":[{\"command\":\"home.bold\",\"params\":{\"range\":\"A1:F1\"}},{\"command\":\"home.fillColor\",\"params\":{\"range\":\"A1:F1\",\"color\":\"#1F9D55\"}}]}}</gridcraft_tool>\n",
-    );
-    prompt.push_str(
-        "- Discover ids/params: <gridcraft_tool>{\"name\":\"list_commands\",\"arguments\":{\"search\":\"filter\"}}</gridcraft_tool> and <gridcraft_tool>{\"name\":\"describe_command\",\"arguments\":{\"command\":\"data.filter\"}}</gridcraft_tool>\n",
-    );
-    prompt.push_str(
-        "- Insert a chart: <gridcraft_tool>{\"name\":\"insert_chart\",\"arguments\":{\"range\":\"B4:B10,C4:C10\",\"type\":\"column\",\"title\":\"Q1 vs Q2\",\"at\":\"K2\"}}</gridcraft_tool>\n",
-    );
-    prompt.push_str("- Clear data: <gridcraft_tool>{\"name\":\"clear_range\",\"arguments\":{\"all\":true}}</gridcraft_tool>\n\n");
     prompt.push_str("User request: ");
     prompt.push_str(user_prompt);
     prompt
@@ -6448,8 +6897,6 @@ fn run_cli_agent_turn(
 ) {
     let mut turn_ctx = TurnContext::new(user_prompt, full_tool_access, allow_ui_tools);
 
-    // Deterministic fast-path for explicit "delete all" / "clear all" requests. Full tool access
-    // skips it so the model decides which clear command (and target) the request needs.
     if !full_tool_access && prompt_wants_delete_all(&turn_ctx.user_prompt) && requested_chart_count(&turn_ctx.user_prompt).is_none() {
         let _ =
             tx.send(WorkerEvent::ToolStart { name: "clear_range".into(), args: "Clearing all data, fills, tables, filters and charts…".into() });
@@ -6467,13 +6914,23 @@ fn run_cli_agent_turn(
     if !full_tool_access {
         let _ = call_control(&control_tx, ctx, "ai.capture_blueprint", json!({}));
     }
-    let live_wb_context = build_live_workbook_context(&control_tx, ctx);
+    let (live_wb_context, sheet_is_empty, has_tables) = build_adaptive_workbook_context(&control_tx, ctx, true);
+    let (_intent, intent_guidance) = crate::ai_tools::analyze_user_intent(user_prompt, sheet_is_empty, has_tables);
     let port_note = match control_port {
-        Some(p) => format!("A live GridCraft control port is also listening on 127.0.0.1:{p}."),
+        Some(p) => format!("Live GridCraft control port: 127.0.0.1:{p}."),
         None => String::new(),
     };
-    let base_prompt =
-        build_terminal_prompt(&live_wb_context, &port_note, user_prompt, full_tool_access, include_command_catalog, allow_ui_tools, &control_tx, ctx);
+    let base_prompt = build_terminal_prompt(
+        &live_wb_context,
+        intent_guidance,
+        &port_note,
+        user_prompt,
+        full_tool_access,
+        include_command_catalog,
+        allow_ui_tools,
+        &control_tx,
+        ctx,
+    );
 
     let work_dir = isolated_agent_workspace();
     let mut prompt_for_attempt = base_prompt.clone();
@@ -6489,6 +6946,7 @@ fn run_cli_agent_turn(
                     return;
                 }
                 if !output.contains("<gridcraft_tool>")
+                    && !output.contains("<tool_call>")
                     && let Some(err_msg) = detect_cli_output_error(&output)
                 {
                     let _ = tx.send(WorkerEvent::Error(err_msg));
@@ -6500,7 +6958,6 @@ fn run_cli_agent_turn(
                 }
                 if !turn_ctx.tool_errors.is_empty() && turn_ctx.tool_success_count == 0 {
                     if attempt == 1 {
-                        // Give the agent one round to correct the command ids/arguments it got wrong.
                         let errors = turn_ctx.tool_errors.join("\n");
                         turn_ctx.tool_errors.clear();
                         turn_ctx.tool_success_count = 0;
@@ -6534,8 +6991,8 @@ fn run_cli_agent_turn(
     }
 }
 
-/// Extract and execute all `<gridcraft_tool>...</gridcraft_tool>` blocks from an assistant response,
-/// returning the remaining human-readable text.
+/// Extract and execute `<gridcraft_tool>`, Qwen `<tool_call>`, or standalone fenced JSON tool
+/// blocks from an assistant response, returning the remaining human-readable text.
 #[cfg(not(target_arch = "wasm32"))]
 fn extract_and_run_gridcraft_tools(
     output: &str,
@@ -6545,61 +7002,197 @@ fn extract_and_run_gridcraft_tools(
     cancel: &AtomicBool,
     turn_ctx: &mut TurnContext,
 ) -> String {
-    let mut clean_reply = String::new();
-    let mut rest = output;
-    while let Some(start) = rest.find("<gridcraft_tool>") {
-        if cancel.load(Ordering::SeqCst) {
+    let (calls, clean_reply) = crate::ai_tools::extract_tool_invocations(output);
+    let (_results, _followup, _summaries) = run_extracted_tool_calls(&calls, control_tx, tx, ctx, cancel, turn_ctx, 4000);
+    clean_reply
+}
+
+// ============================================================================
+// Subprocess & Fast In-Process Local HTTP Helpers
+// ============================================================================
+
+/// Parse an `http://host[:port][/path]` URL into `(socket_host_port, host_header, path_and_query)`.
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_http_url(url: &str) -> Result<(String, String, String), String> {
+    let rest = url.strip_prefix("http://").ok_or_else(|| format!("Not a plain http:// URL: {url}"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err(format!("Missing host in URL: {url}"));
+    }
+    let has_port = if authority.starts_with('[') { authority.contains("]:") } else { authority.contains(':') };
+    let host_port = if has_port { authority.to_string() } else { format!("{authority}:80") };
+    Ok((host_port, authority.to_string(), path.to_string()))
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body without panicking on partial/malformed inputs.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_http_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some(rel_end) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&data[pos..pos + rel_end]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| format!("Invalid HTTP chunk size `{size_hex}`"))?;
+        pos += rel_end + 2;
+        if chunk_size == 0 {
             break;
         }
-        clean_reply.push_str(&rest[..start]);
-        let after_start = &rest[start + "<gridcraft_tool>".len()..];
-        if let Some(end) = after_start.find("</gridcraft_tool>") {
-            let json_str = after_start[..end].trim();
-            if let Some(val) = parse_tool_json_flexible(json_str) {
-                let name = val.get("name").and_then(Value::as_str).unwrap_or("execute_command").to_string();
-                let t_args = val.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let _ = tx.send(WorkerEvent::ToolStart { name: name.clone(), args: humanize_tool_start(&name, &t_args) });
-                ctx.request_repaint();
-                let res = execute_mcp_tool(control_tx, ctx, &name, &t_args, turn_ctx);
-                let (summary, is_error) = match res {
-                    Ok(v) => {
-                        turn_ctx.tool_success_count += 1;
-                        (humanize_tool_done(&name, &t_args, &v), false)
-                    }
-                    Err(e) => {
-                        turn_ctx.tool_errors.push(e.clone());
-                        (format!("Failed: {e}"), true)
-                    }
-                };
-                let _ = tx.send(WorkerEvent::ToolDone { name, summary, is_error });
-                ctx.request_repaint();
-            }
-            rest = &after_start[end + "</gridcraft_tool>".len()..];
-        } else {
-            clean_reply.push_str(after_start);
-            rest = "";
+        let end = pos.saturating_add(chunk_size).min(data.len());
+        out.extend_from_slice(&data[pos..end]);
+        pos = end;
+        if data.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
         }
     }
-    clean_reply.push_str(rest);
-    clean_reply.trim().to_string()
+    Ok(out)
 }
 
+/// Parse a raw HTTP/1.x response into its UTF-8 body string, decoding `chunked` encoding when used.
+/// Preserves JSON error payloads on 4xx/5xx so callers can inspect structured provider error messages.
 #[cfg(not(target_arch = "wasm32"))]
-fn parse_tool_json_flexible(raw: &str) -> Option<Value> {
-    let trimmed = raw.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        return Some(v);
+fn parse_http_response(raw: &[u8]) -> Result<String, String> {
+    let (hdr_bytes, body_bytes) = if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        (&raw[..idx], &raw[idx + 4..])
+    } else if let Some(idx) = raw.windows(2).position(|w| w == b"\n\n") {
+        (&raw[..idx], &raw[idx + 2..])
+    } else {
+        return Err("Incomplete HTTP response from local server".into());
+    };
+
+    let hdr_str = String::from_utf8_lossy(hdr_bytes);
+    let mut lines = hdr_str.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status_code: u16 = status_line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            } else if key == "content-length"
+                && let Ok(len) = val.parse::<usize>()
+            {
+                content_length = Some(len);
+            }
+        }
     }
-    None
+
+    let decoded = if is_chunked {
+        decode_http_chunked(body_bytes)?
+    } else if let Some(len) = content_length {
+        body_bytes[..len.min(body_bytes.len())].to_vec()
+    } else {
+        body_bytes.to_vec()
+    };
+
+    let text = String::from_utf8_lossy(&decoded).trim().to_string();
+    if status_code >= 400 && !text.starts_with('{') {
+        let preview: String = text.chars().take(180).collect();
+        return Err(if preview.is_empty() { format!("HTTP {status_code}") } else { format!("HTTP {status_code}: {preview}") });
+    }
+    Ok(text)
 }
 
-// ============================================================================
-// Subprocess & HTTP Helpers (Non-Blocking Threaded Readers + Process Tree Kill)
-// ============================================================================
+/// Pure-Rust, zero-subprocess, zero-tempfile HTTP/1.1 client for local `http://` servers
+/// (Ollama, LM Studio, llama.cpp, vLLM). Polls cancellation every 80ms while waiting for tokens.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::disallowed_methods)]
+fn local_http_request(
+    method: &str,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    cancel: &AtomicBool,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::{Duration, Instant};
+
+    let (host_port, host_header, path) = parse_http_url(url)?;
+    let addrs: Vec<_> = host_port.to_socket_addrs().map_err(|e| format!("Could not resolve `{host_port}`: {e}"))?.collect();
+    if addrs.is_empty() {
+        return Err(format!("No socket addresses resolved for `{host_port}`"));
+    }
+
+    let mut stream_opt = None;
+    let mut last_err = String::new();
+    for addr in addrs {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Task was cancelled.".into());
+        }
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+            Ok(s) => {
+                stream_opt = Some(s);
+                break;
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    let mut stream = stream_opt.ok_or_else(|| format!("Connection to `{host_port}` failed: {last_err}"))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
+
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\n");
+    let mut has_content_type = false;
+    for (k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(bytes) = body {
+        if !has_content_type {
+            req.push_str("Content-Type: application/json\r\n");
+        }
+        req.push_str(&format!("Content-Length: {}\r\n", bytes.len()));
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).map_err(|e| format!("Local HTTP write error: {e}"))?;
+    if let Some(bytes) = body {
+        stream.write_all(bytes).map_err(|e| format!("Local HTTP body write error: {e}"))?;
+    }
+    stream.flush().map_err(|e| format!("Local HTTP flush error: {e}"))?;
+
+    let start = Instant::now();
+    let max_dur = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs));
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Task was cancelled.".into());
+        }
+        if max_dur.is_some_and(|limit| start.elapsed() > limit) {
+            return Err(format!("Local HTTP request timed out after {timeout_secs}s."));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+            Err(e) => {
+                if !raw.is_empty() {
+                    break;
+                }
+                return Err(format!("Local HTTP read error: {e}"));
+            }
+        }
+    }
+
+    parse_http_response(&raw)
+}
 
 #[cfg(not(target_arch = "wasm32"))]
-// Native-only code: the workspace forbids clock reads on wasm because they trap there.
-#[allow(clippy::disallowed_methods)]
 fn http_post_json(
     url: &str,
     provider: ApiProvider,
@@ -6609,55 +7202,62 @@ fn http_post_json(
     is_local: bool,
     timeout_secs: u64,
 ) -> Result<Value, String> {
-    let temp_dir = std::env::temp_dir();
-    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let req_path = temp_dir.join(format!("gc_ai_req_{id}.json"));
     let body_bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
-    std::fs::write(&req_path, &body_bytes).map_err(|e| format!("temp file write: {e}"))?;
 
-    // A timeout of 0 means "no request timeout": a slow local model may take as long as it needs.
-    // Cancel/Stop still aborts the process, and real HTTP/network/model errors are still reported.
-    let mut args: Vec<String> = vec!["-sS".into()];
-    if timeout_secs > 0 {
-        args.push("--max-time".into());
-        args.push(timeout_secs.to_string());
-    }
-    args.extend(["-X".into(), "POST".into(), url.to_string(), "-H".into(), "Content-Type: application/json".into()]);
+    // Fast path: plain `http://` (local Ollama / LM Studio / llama.cpp / vLLM) runs directly over
+    // a pure-Rust TcpStream with zero subprocess spawning and zero temporary files on disk.
+    let out = if url.starts_with("http://") {
+        let mut owned_headers: Vec<(&str, String)> = Vec::new();
+        if provider == ApiProvider::Anthropic {
+            owned_headers.push(("x-api-key", api_key.to_string()));
+            owned_headers.push(("anthropic-version", "2023-06-01".to_string()));
+        } else if !api_key.is_empty() {
+            owned_headers.push(("Authorization", format!("Bearer {api_key}")));
+        }
+        let header_refs: Vec<(&str, &str)> = owned_headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        local_http_request("POST", url, &header_refs, Some(&body_bytes), cancel, timeout_secs)?
+    } else {
+        // HTTPS path: pipe JSON directly via stdin (`--data-binary @-`) — zero temp files on disk!
+        let mut args: Vec<String> = vec!["-sS".into()];
+        if timeout_secs > 0 {
+            args.push("--max-time".into());
+            args.push(timeout_secs.to_string());
+        }
+        args.extend(["-X".into(), "POST".into(), url.to_string(), "-H".into(), "Content-Type: application/json".into()]);
 
-    if provider == ApiProvider::Anthropic {
-        args.push("-H".into());
-        args.push(format!("x-api-key: {api_key}"));
-        args.push("-H".into());
-        args.push("anthropic-version: 2023-06-01".into());
-    } else if !api_key.is_empty() {
-        args.push("-H".into());
-        args.push(format!("Authorization: Bearer {api_key}"));
-    }
+        if provider == ApiProvider::Anthropic {
+            args.push("-H".into());
+            args.push(format!("x-api-key: {api_key}"));
+            args.push("-H".into());
+            args.push("anthropic-version: 2023-06-01".into());
+        } else if !api_key.is_empty() {
+            args.push("-H".into());
+            args.push(format!("Authorization: Bearer {api_key}"));
+        }
 
-    if provider == ApiProvider::OpenRouter {
-        args.push("-H".into());
-        args.push("HTTP-Referer: https://github.com/sergioregar/Morbid".into());
-        args.push("-H".into());
-        args.push("X-Title: GridCraft".into());
-    }
+        if provider == ApiProvider::OpenRouter {
+            args.push("-H".into());
+            args.push("HTTP-Referer: https://github.com/sergioregar/Morbid".into());
+            args.push("-H".into());
+            args.push("X-Title: GridCraft".into());
+        }
 
-    args.push("--data-binary".into());
-    args.push(format!("@{}", req_path.display()));
+        args.push("--data-binary".into());
+        args.push("@-".into());
 
-    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let res = run_process_cancellable_with_stdin(
-        curl_bin,
-        &arg_refs,
-        None,
-        None,
-        cancel,
-        is_local,
-        if timeout_secs == 0 { 0 } else { timeout_secs.saturating_add(5) },
-    );
-    let _ = std::fs::remove_file(&req_path);
+        let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_process_cancellable_with_stdin(
+            curl_bin,
+            &arg_refs,
+            Some(&body_bytes),
+            None,
+            cancel,
+            is_local,
+            if timeout_secs == 0 { 0 } else { timeout_secs.saturating_add(5) },
+        )?
+    };
 
-    let out = res?;
     serde_json::from_str::<Value>(&out).map_err(|e| {
         let preview: String = out.chars().take(180).collect();
         format!("Invalid JSON response ({e}): {preview}")
@@ -6736,7 +7336,7 @@ fn run_process_cancellable_with_stdin(
     stdin_data: Option<&[u8]>,
     work_dir: Option<&std::path::Path>,
     cancel: &AtomicBool,
-    is_local: bool,
+    _is_local: bool,
     timeout_secs: u64,
 ) -> Result<String, String> {
     use std::io::{Read, Write};
@@ -6798,7 +7398,6 @@ fn run_process_cancellable_with_stdin(
     }
 
     let start = Instant::now();
-    let mut last_net_check = Instant::now();
     let max_dur = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs.max(5)));
 
     loop {
@@ -6806,21 +7405,14 @@ fn run_process_cancellable_with_stdin(
             kill_process_tree(&mut child);
             return Err("Task was cancelled.".into());
         }
-        if !is_local && last_net_check.elapsed() >= Duration::from_secs(3) {
-            last_net_check = Instant::now();
-            if !check_internet_online(None) {
-                kill_process_tree(&mut child);
-                return Err("Internet connection lost; active task stopped.".into());
-            }
-        }
         match child.try_wait() {
             Ok(Some(status)) => {
-                // Wait up to 250ms for reader threads to drain buffered output, without blocking if a daemon kept the pipe open
+                // Wait up to 200ms for reader threads to drain buffered output, without blocking if a daemon kept the pipe open.
                 let drain_start = Instant::now();
                 while (!stdout_done.load(Ordering::SeqCst) || !stderr_done.load(Ordering::SeqCst))
-                    && drain_start.elapsed() < Duration::from_millis(250)
+                    && drain_start.elapsed() < Duration::from_millis(200)
                 {
-                    std::thread::sleep(Duration::from_millis(15));
+                    std::thread::sleep(Duration::from_millis(8));
                 }
                 let stdout = stdout_buf.lock().map(|g| String::from_utf8_lossy(&g).trim().to_string()).unwrap_or_default();
                 let stderr = stderr_buf.lock().map(|g| String::from_utf8_lossy(&g).trim().to_string()).unwrap_or_default();
@@ -6835,7 +7427,7 @@ fn run_process_cancellable_with_stdin(
                     kill_process_tree(&mut child);
                     let partial_out = stdout_buf.lock().map(|g| String::from_utf8_lossy(&g).trim().to_string()).unwrap_or_default();
                     let partial_err = stderr_buf.lock().map(|g| String::from_utf8_lossy(&g).trim().to_string()).unwrap_or_default();
-                    if !partial_out.is_empty() && partial_out.contains("<gridcraft_tool>") {
+                    if !partial_out.is_empty() && (partial_out.contains("<gridcraft_tool>") || partial_out.contains("<tool_call>")) {
                         return Ok(partial_out);
                     }
                     if !partial_err.is_empty() {
@@ -6843,7 +7435,8 @@ fn run_process_cancellable_with_stdin(
                     }
                     return Err(format!("Request timed out after {timeout_secs}s waiting for response from `{program}`."));
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                let poll_ms = if start.elapsed() < Duration::from_secs(2) { 10 } else { 20 };
+                std::thread::sleep(Duration::from_millis(poll_ms));
             }
             Err(e) => return Err(e.to_string()),
         }
@@ -7276,5 +7869,26 @@ mod tests {
         assert_eq!(merge_voice_transcript("", "  make a report  "), "make a report");
         assert_eq!(merge_voice_transcript("make", "a sales report"), "make a sales report");
         assert_eq!(merge_voice_transcript("draft  ", "add a total"), "draft add a total");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn local_http_parses_urls_chunked_bodies_and_json_errors() {
+        assert_eq!(
+            parse_http_url("http://127.0.0.1:11434/v1/chat/completions"),
+            Ok(("127.0.0.1:11434".into(), "127.0.0.1:11434".into(), "/v1/chat/completions".into()))
+        );
+        assert_eq!(parse_http_url("http://localhost"), Ok(("localhost:80".into(), "localhost".into(), "/".into())));
+        assert_eq!(parse_http_url("http://[::1]:11434/api/tags"), Ok(("[::1]:11434".into(), "[::1]:11434".into(), "/api/tags".into())));
+
+        let chunked_resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"ok\":tru\r\n2\r\ne}\r\n0\r\n\r\n";
+        assert_eq!(parse_http_response(chunked_resp), Ok("{\"ok\":true}".into()));
+
+        // 400 JSON error body is preserved so the loop can inspect `error.message` and retry without native tools.
+        let err_json = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n{\"error\":{\"message\":\"does not support tools\"}}";
+        assert_eq!(parse_http_response(err_json), Ok("{\"error\":{\"message\":\"does not support tools\"}}".into()));
+
+        let err_plain = b"HTTP/1.1 502 Bad Gateway\r\n\r\nupstream down";
+        assert!(parse_http_response(err_plain).is_err());
     }
 }
