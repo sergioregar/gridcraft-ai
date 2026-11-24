@@ -740,12 +740,6 @@ pub(crate) fn paint_overlays(input: OverlayInput<'_>) {
         );
     }
     // Notes: shown on hover (or always when marked visible).
-    if app.grid.pane.as_deref() == Some("aiAgent")
-        && app.ai_agent.show_table_badges
-        && let Some(sheet_arc) = wb.sheets.get(si)
-    {
-        paint_ai_table_indicators(app, p, geo, sheet_arc);
-    }
     let hover = app.grid.hover_cell;
     let all_notes = app.session.show_all_notes;
     for (c, cm) in &sh.comments {
@@ -817,39 +811,6 @@ pub(crate) fn paint_overlays(input: OverlayInput<'_>) {
         }
     }
     let _ = (wb, si);
-}
-
-/// Paint crisp, non-intrusive `Table 1`, `Table 2`, … indicator badges and subtle outlines over
-/// detected tables while the AI Agent pane is open so the user and agent share exact table labels.
-fn paint_ai_table_indicators(app: &mut SheetApp, p: &Painter, geo: &Geo, sheet: &Arc<Sheet>) {
-    let t = Tokens::get(p.ctx());
-    let clip = p.clip_rect();
-    let font = theme::ui_bold(10.5);
-    let outline_stroke = Stroke::new(1.0, t.accent.gamma_multiply(0.45));
-    let badge_stroke = Stroke::new(1.0, t.accent.gamma_multiply(0.85));
-    let indicators: Vec<(RangeRef, String)> =
-        app.ai_agent.active_sheet_table_indicators(sheet).iter().map(|ind| (ind.range, ind.display_label.clone())).collect();
-    for (range, label) in indicators {
-        let rect = geo.range_rect(sheet, range);
-        if !rect.expand(28.0).intersects(clip) {
-            continue;
-        }
-        p.rect_stroke(rect, 2.0, outline_stroke, StrokeKind::Outside);
-        let galley = p.layout_no_wrap(label, font.clone(), t.text);
-        let pill_size = vec2(galley.size().x + 10.0, galley.size().y + 4.0);
-        let pill_pos = if rect.top() - pill_size.y - 2.0 >= clip.top() {
-            pos2(rect.left().max(clip.left() + 2.0), rect.top() - pill_size.y - 2.0)
-        } else {
-            pos2((rect.right() - pill_size.x - 2.0).max(rect.left() + 2.0), rect.top() + 2.0)
-        };
-        let pill_rect = Rect::from_min_size(pill_pos, pill_size);
-        if !pill_rect.intersects(clip) {
-            continue;
-        }
-        p.rect_filled(pill_rect, 4.0, t.menu_bg);
-        p.rect_stroke(pill_rect, 4.0, badge_stroke, StrokeKind::Inside);
-        p.galley(pos2(pill_rect.left() + 5.0, pill_rect.top() + 2.0), galley, t.text);
-    }
 }
 
 fn paint_pages(app: &mut SheetApp, p: &Painter, geo: &Geo, sh: &Sheet) {

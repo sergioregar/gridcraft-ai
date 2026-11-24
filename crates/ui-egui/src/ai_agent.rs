@@ -407,8 +407,8 @@ pub struct AiErrorLogEntry {
     pub reason: String,
 }
 
-/// Identified table block on a sheet (formal Excel table or 2D connected grid table), used for
-/// visual grid badges (`Table 1`, `Table 2`, …) and cross-sheet AI table selection/copying.
+/// Identified table block on a sheet (formal Excel table or 2D connected grid table), kept hidden
+/// from the grid and enriched with semantic metadata strictly for the LLM to identify tables cleanly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SheetTableIndicator {
     pub index: usize,
@@ -423,7 +423,30 @@ pub(crate) struct SheetTableIndicator {
     pub is_formal: bool,
 }
 
-/// One file's AI chat session: its History, draft, and sheet navigation memory parked per workbook.
+/// Hidden semantic provenance metadata for one table (never drawn on the grid; fed exclusively to
+/// the LLM so natural references like "Salin table gabungan dari table sebelumnya" resolve accurately).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TableProvenance {
+    pub sheet_uid: u64,
+    pub range: RangeRef,
+    pub origin: String,
+    pub last_prompt: String,
+    pub history: Vec<String>,
+    pub last_turn: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+struct PreTurnTableSnap {
+    sheet_uid: u64,
+    range: RangeRef,
+    title: Option<String>,
+    headers: Vec<String>,
+    sample_items: Vec<String>,
+    data_rows: usize,
+}
+
+/// One file's AI chat session: its History, draft, sheet navigation memory, and hidden table metadata.
 #[derive(Default)]
 struct ChatSession {
     messages: Vec<ChatEntry>,
@@ -431,6 +454,8 @@ struct ChatSession {
     tracked_active_sheet: Option<(u64, String)>,
     tracked_sheets: Vec<(u64, String)>,
     pending_sheet_events: Vec<String>,
+    table_provenance: Vec<TableProvenance>,
+    turn_counter: u64,
 }
 
 /// State of the AI Agent panel.
@@ -544,9 +569,6 @@ pub struct AiAgentState {
     error_logs_loaded: bool,
     /// When true, displays the dedicated AI Agent Error Log viewer inside the pane.
     pub show_error_log: bool,
-    /// When true (default), renders crisp `Table 1`, `Table 2`, … indicator badges on the grid
-    /// while the AI Agent pane is open.
-    pub show_table_badges: bool,
     /// Metadata of the currently active/last submitted prompt so backend errors also log cleanly.
     last_user_prompt: String,
     last_prompt_sheet: String,
@@ -555,8 +577,12 @@ pub struct AiAgentState {
     tracked_active_sheet: Option<(u64, String)>,
     tracked_sheets: Vec<(u64, String)>,
     pending_sheet_events: Vec<String>,
-    /// Cached 2D table indicators for the current active sheet (recomputed only when `Arc<Sheet>` changes).
-    table_indicators_cache: Option<(std::sync::Weak<gridcraft_engine::model::Sheet>, Vec<SheetTableIndicator>)>,
+    /// Hidden per-table semantic provenance metadata (origin, merge history, last prompt/turn) kept
+    /// strictly for the LLM — never rendered as clutter on the grid.
+    table_provenance: Vec<TableProvenance>,
+    turn_counter: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pre_turn_tables: Vec<PreTurnTableSnap>,
     /// Snapshot of Table 1's style/formula/table blueprint before the turn starts so merged tables match Table 1!
     #[cfg(not(target_arch = "wasm32"))]
     table_blueprint: Option<TableStyleBlueprint>,
@@ -647,14 +673,16 @@ impl Default for AiAgentState {
             error_logs: Vec::new(),
             error_logs_loaded: false,
             show_error_log: false,
-            show_table_badges: true,
             last_user_prompt: String::new(),
             last_prompt_sheet: String::new(),
             last_prompt_backend: String::new(),
             tracked_active_sheet: None,
             tracked_sheets: Vec::new(),
             pending_sheet_events: Vec::new(),
-            table_indicators_cache: None,
+            table_provenance: Vec::new(),
+            turn_counter: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pre_turn_tables: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             table_blueprint: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -948,6 +976,8 @@ impl AiAgentState {
                 tracked_active_sheet: self.tracked_active_sheet.take(),
                 tracked_sheets: std::mem::take(&mut self.tracked_sheets),
                 pending_sheet_events: std::mem::take(&mut self.pending_sheet_events),
+                table_provenance: std::mem::take(&mut self.table_provenance),
+                turn_counter: self.turn_counter,
             };
             if was_running {
                 session.messages.push(ChatEntry::System("Task stopped because the active file changed.".into()));
@@ -960,7 +990,8 @@ impl AiAgentState {
         self.tracked_active_sheet = session.tracked_active_sheet;
         self.tracked_sheets = session.tracked_sheets;
         self.pending_sheet_events = session.pending_sheet_events;
-        self.table_indicators_cache = None;
+        self.table_provenance = session.table_provenance;
+        self.turn_counter = session.turn_counter;
         self.session_doc = Some(doc);
         self.error_notification = None;
         self.reset_agy_session();
@@ -1014,7 +1045,6 @@ impl AiAgentState {
             if !self.messages.is_empty() {
                 self.messages.push(ChatEntry::System(format!("Switched to sheet \"{cur_name}\"")));
             }
-            self.table_indicators_cache = None;
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.table_blueprint = None;
@@ -1031,16 +1061,6 @@ impl AiAgentState {
             let excess = self.pending_sheet_events.len() - 12;
             self.pending_sheet_events.drain(..excess);
         }
-    }
-
-    /// Cached 2D table indicators for `sheet` (recomputed only when the `Arc<Sheet>` changes).
-    pub(crate) fn active_sheet_table_indicators(&mut self, sheet: &Arc<gridcraft_engine::model::Sheet>) -> &[SheetTableIndicator] {
-        let hit = self.table_indicators_cache.as_ref().is_some_and(|(weak, _)| weak.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, sheet)));
-        if !hit {
-            let detected = detect_sheet_table_indicators(sheet);
-            self.table_indicators_cache = Some((Arc::downgrade(sheet), detected));
-        }
-        self.table_indicators_cache.as_ref().map(|(_, v)| v.as_slice()).unwrap_or(&[])
     }
 
     /// Load persisted AI Agent error logs from `ai_agent_error_log.txt` once per session.
@@ -1506,56 +1526,17 @@ fn show_log_error_button(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
-/// Compact active-sheet & table-indicator strip so both user and AI share live sheet names and
-/// `Table 1`, `Table 2`, … labels. Clicking a table pill selects that table on the sheet.
+/// Compact active-sheet indicator strip so the user always sees which sheet the AI is targeting.
+/// Table indicators & rich semantic metadata are kept hidden for the LLM so the sheet stays clean.
 fn show_active_sheet_strip(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
-    let sheet_info = app.session.active().and_then(|d| {
-        let idx = d.wb.active_sheet();
-        d.wb.sheets.get(idx).cloned().map(|sh| (sh.name.clone(), sh))
-    });
-    let Some((sheet_name, sheet_arc)) = sheet_info else {
+    let Some(sheet_name) = app.session.active().and_then(|d| d.wb.active().map(|sh| sh.name.clone())) else {
         return;
     };
-    let indicators: Vec<(String, RangeRef, String)> = app
-        .ai_agent
-        .active_sheet_table_indicators(&sheet_arc)
-        .iter()
-        .map(|ind| {
-            let hdrs = if ind.headers.is_empty() { String::new() } else { format!(" · {}", ind.headers.join(", ")) };
-            let tip = format!("{} ({}){} — click to select", ind.display_label, ind.range.a1(), hdrs);
-            (ind.display_label.clone(), ind.range, tip)
-        })
-        .collect();
-
     ui.add_space(4.0);
-    let mut select_range: Option<RangeRef> = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.spacing_mut().item_spacing.y = 3.0;
-        ui.label(RichText::new(format!("Sheet: {}", elide_text(&sheet_name, 18))).small().strong().color(t.text_dim))
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("Sheet: {}", elide_text(&sheet_name, 28))).small().strong().color(t.text_dim))
             .on_hover_text(format!("Active sheet: {sheet_name}"));
-        if !indicators.is_empty() {
-            ui.label(RichText::new("·").small().color(t.text_dim));
-            for (label, range, tip) in &indicators {
-                let btn = ui.add(egui::Button::new(RichText::new(elide_text(label, 18)).small().color(t.accent)).small()).on_hover_text(tip);
-                if btn.clicked() {
-                    select_range = Some(*range);
-                }
-            }
-            let badge_txt = if app.ai_agent.show_table_badges { "Tags: On" } else { "Tags: Off" };
-            if ui
-                .add(egui::Button::new(RichText::new(badge_txt).small().color(t.text_dim)).frame(false))
-                .on_hover_text("Show or hide Table 1 / Table 2 indicator badges on the grid")
-                .clicked()
-            {
-                app.ai_agent.show_table_badges = !app.ai_agent.show_table_badges;
-            }
-        }
     });
-    if let Some(range) = select_range {
-        let _ = app.run("selection.set", json!({"range": range.a1()}));
-        app.grid.ensure_visible = true;
-    }
 }
 
 /// Dedicated AI Agent Error Log viewer (`LogError`): lists failed prompts, raw tool/backend errors,
@@ -3344,19 +3325,32 @@ pub(crate) fn detect_sheet_table_indicators(sh: &gridcraft_engine::model::Sheet)
                     break;
                 }
             }
-            // Also check for a standalone heading label 1 row above the table's top-left corner (separated by 0 blank rows or merged banner).
-            if title_hint.is_none()
-                && let Some(above) = r0.checked_sub(1)
-            {
-                let above_non_empty: Vec<u32> = (c0..=c1).filter(|&c| cell_has_content(above, c)).collect();
-                if above_non_empty.len() == 1
-                    && above_non_empty[0] == c0
-                    && let Some(cell) = sh.cell(CellRef::new(above, c0))
-                    && let gridcraft_engine::core::Value::Text(s) = &cell.value
-                {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() && trimmed.chars().count() <= 40 {
-                        title_hint = Some(trimmed.to_string());
+            // Also check for a standalone heading/title label above the table's top-left corner:
+            // directly 1 row above, or separated by 1 blank spacer row (including Title + Subtitle + spacer).
+            if title_hint.is_none() {
+                let single_title_at = |row: u32| -> Option<String> {
+                    let row_cols: Vec<u32> = (c0..=c1).filter(|&c| cell_has_content(row, c)).collect();
+                    if row_cols.len() == 1
+                        && row_cols[0] == c0
+                        && let Some(cell) = sh.cell(CellRef::new(row, c0))
+                        && let gridcraft_engine::core::Value::Text(s) = &cell.value
+                    {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && trimmed.chars().count() <= 48 {
+                            return Some(trimmed.to_string());
+                        }
+                    }
+                    None
+                };
+                if let Some(above1) = r0.checked_sub(1) {
+                    if let Some(t1) = single_title_at(above1) {
+                        // Prefer main title if `above1` is a subtitle right under a single-cell title on `above2`.
+                        title_hint = above1.checked_sub(1).and_then(single_title_at).or(Some(t1));
+                    } else if (c0..=c1).all(|c| !cell_has_content(above1, c))
+                        && let Some(above2) = r0.checked_sub(2)
+                        && let Some(t2) = single_title_at(above2)
+                    {
+                        title_hint = above2.checked_sub(1).and_then(single_title_at).or(Some(t2));
                     }
                 }
             }
@@ -3695,7 +3689,13 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
     match method {
         "ai.capture_blueprint" => {
             app.ai_agent.table_blueprint = capture_table_blueprint_from_app(app);
+            snapshot_tables_before_turn_on_app(app);
             Some(json!({"ok": true, "result": {"captured": app.ai_agent.table_blueprint.is_some()}}))
+        }
+        "ai.record_turn_table_metadata" => {
+            let prompt = params.get("prompt").and_then(Value::as_str).unwrap_or("");
+            let tracked = record_turn_table_metadata_on_app(app, prompt);
+            Some(json!({"ok": true, "result": {"tracked": tracked}}))
         }
         "ai.sync_table_format" => {
             let merge_requested = params.get("merge_requested").and_then(Value::as_bool).unwrap_or(false);
@@ -3709,7 +3709,10 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
                 && range_str.is_empty()
                 && !all
             {
-                let resolved = app.session.active().and_then(|d| d.wb.active()).and_then(|sh| resolve_table_selector_on_sheet(sh, tbl_sel));
+                let resolved = app.session.active().and_then(|d| {
+                    let sh = d.wb.active()?;
+                    resolve_table_selector(&d.wb, sh, &app.ai_agent.table_provenance, tbl_sel)
+                });
                 let Some(ind) = resolved else {
                     let avail = app
                         .session
@@ -3782,7 +3785,8 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
                 };
                 match app.run(cmd, run_params) {
                     Ok(v) => {
-                        if reconcile_writes && matches!(cmd, "range.setValues" | "cell.set") {
+                        if reconcile_writes && matches!(cmd, "range.setValues" | "cell.set" | "edit.paste" | "home.paste" | "home.insertCopiedCells")
+                        {
                             reconcile_table_styles_on_app(app, written_opt);
                         }
                         results.push(json!({"index": index, "command": cmd, "ok": true, "result": v}));
@@ -3833,10 +3837,492 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
     }
 }
 
-/// Match a table selector (`2`, `"Table 2"`, `"T2"`, `"kedua"`, `"Sales"`, or a header keyword)
-/// against the detected `SheetTableIndicator` list on `sh`.
+/// Classify an RGB color into a human-friendly semantic color name for hidden table metadata.
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_table_selector_on_sheet(sh: &gridcraft_engine::model::Sheet, selector: &Value) -> Option<SheetTableIndicator> {
+fn classify_rgb_color_name(rgb: [u8; 3]) -> &'static str {
+    let r = f32::from(rgb[0]) / 255.0;
+    let g = f32::from(rgb[1]) / 255.0;
+    let b = f32::from(rgb[2]) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let l = (max + min) * 0.5;
+    if delta < 0.08 {
+        if l < 0.25 {
+            return "dark";
+        }
+        if l > 0.88 {
+            return "light";
+        }
+        return "gray";
+    }
+    let mut h = if (max - r).abs() < f32::EPSILON {
+        60.0 * (((g - b) / delta) % 6.0)
+    } else if (max - g).abs() < f32::EPSILON {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    if h < 0.0 {
+        h += 360.0;
+    }
+    if !(18.0..340.0).contains(&h) {
+        if l > 0.72 { "pink" } else { "red" }
+    } else if h < 40.0 {
+        "orange"
+    } else if h < 70.0 {
+        "yellow"
+    } else if h < 162.0 {
+        "green"
+    } else if h < 195.0 {
+        "teal"
+    } else if h < 258.0 {
+        "blue"
+    } else if h < 310.0 {
+        "purple"
+    } else {
+        "pink"
+    }
+}
+
+/// Detect the header fill color label (e.g. `"green (#1D6F42)"`, `"blue (#4A4AE8)"`) for hidden table metadata.
+#[cfg(not(target_arch = "wasm32"))]
+fn table_header_color_label(
+    wb: &gridcraft_engine::model::Workbook,
+    sh: &gridcraft_engine::model::Sheet,
+    ind: &SheetTableIndicator,
+) -> Option<String> {
+    let row = ind.header_row.unwrap_or(ind.range.start.row);
+    for col in ind.range.start.col..=ind.range.end.col {
+        let st = wb.styles.get(sh.style_id(CellRef::new(row, col)));
+        if st.fill.pattern == gridcraft_engine::model::PatternType::Solid
+            && let Some(rgb) = st.fill.fg.resolve(&wb.theme)
+            && rgb != [255, 255, 255]
+        {
+            return Some(format!("{} (#{:02X}{:02X}{:02X})", classify_rgb_color_name(rgb), rgb[0], rgb[1], rgb[2]));
+        }
+    }
+    None
+}
+
+/// Describe a table's spatial placement relative to sibling tables on the same sheet (`"left"`, `"right"`, `"top"`, etc.).
+#[cfg(not(target_arch = "wasm32"))]
+fn table_spatial_position(ind: &SheetTableIndicator, all: &[SheetTableIndicator]) -> String {
+    if all.len() <= 1 {
+        return "only table".into();
+    }
+    let min_c = all.iter().map(|t| t.range.start.col).min().unwrap_or(ind.range.start.col);
+    let max_c = all.iter().map(|t| t.range.start.col).max().unwrap_or(ind.range.start.col);
+    let min_r = all.iter().map(|t| t.range.start.row).min().unwrap_or(ind.range.start.row);
+    let max_r = all.iter().map(|t| t.range.start.row).max().unwrap_or(ind.range.start.row);
+
+    let horiz = if max_c > min_c {
+        if ind.range.start.col == min_c {
+            Some("left")
+        } else if ind.range.start.col == max_c {
+            Some("right")
+        } else {
+            Some("middle")
+        }
+    } else {
+        None
+    };
+    let vert = if max_r > min_r {
+        if ind.range.start.row == min_r {
+            Some("top")
+        } else if ind.range.start.row == max_r {
+            Some("bottom")
+        } else {
+            Some("middle")
+        }
+    } else {
+        None
+    };
+    match (vert, horiz) {
+        (Some(v), Some(h)) => format!("{v}-{h}"),
+        (None, Some(h)) => h.to_string(),
+        (Some(v), None) => v.to_string(),
+        (None, None) => "only table".into(),
+    }
+}
+
+/// Collect all trimmed text labels from the primary label column of a table (up to `limit` items).
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_table_item_labels(sh: &gridcraft_engine::model::Sheet, ind: &SheetTableIndicator, limit: usize) -> Vec<String> {
+    if ind.data_end_row < ind.data_start_row {
+        return Vec::new();
+    }
+    let mut text_cols = Vec::new();
+    for col in ind.range.start.col..=ind.range.end.col {
+        let mut text_cnt = 0usize;
+        let mut non_empty = 0usize;
+        for row in ind.data_start_row..=ind.data_end_row {
+            if let Some(cell) = sh.cell(CellRef::new(row, col)) {
+                match &cell.value {
+                    gridcraft_engine::core::Value::Text(s) if !s.trim().is_empty() => {
+                        text_cnt += 1;
+                        non_empty += 1;
+                    }
+                    gridcraft_engine::core::Value::Empty if cell.formula.is_none() => {}
+                    _ => non_empty += 1,
+                }
+            }
+        }
+        if non_empty > 0 && text_cnt * 2 >= non_empty {
+            text_cols.push(col);
+        }
+    }
+    let item_col = text_cols.first().copied().unwrap_or(ind.range.start.col);
+    let mut items = Vec::new();
+    for row in ind.data_start_row..=ind.data_end_row {
+        if let Some(cell) = sh.cell(CellRef::new(row, item_col))
+            && let gridcraft_engine::core::Value::Text(s) = &cell.value
+        {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                items.push(trimmed.to_string());
+                if items.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    items
+}
+
+/// Extract compact `(sample_items, distinct_categories)` for hidden table metadata so the LLM
+/// recognizes every table by its real content (including both ends of merged tables!).
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_table_items_and_categories(sh: &gridcraft_engine::model::Sheet, ind: &SheetTableIndicator) -> (Vec<String>, Vec<String>) {
+    if ind.data_end_row < ind.data_start_row {
+        return (Vec::new(), Vec::new());
+    }
+    let mut text_cols = Vec::new();
+    for col in ind.range.start.col..=ind.range.end.col {
+        let mut text_cnt = 0usize;
+        let mut non_empty = 0usize;
+        for row in ind.data_start_row..=ind.data_end_row {
+            if let Some(cell) = sh.cell(CellRef::new(row, col)) {
+                match &cell.value {
+                    gridcraft_engine::core::Value::Text(s) if !s.trim().is_empty() => {
+                        text_cnt += 1;
+                        non_empty += 1;
+                    }
+                    gridcraft_engine::core::Value::Empty if cell.formula.is_none() => {}
+                    _ => non_empty += 1,
+                }
+            }
+        }
+        if non_empty > 0 && text_cnt * 2 >= non_empty {
+            text_cols.push(col);
+        }
+    }
+
+    let item_col = text_cols.first().copied().unwrap_or(ind.range.start.col);
+    let mut all_items = Vec::new();
+    for row in ind.data_start_row..=ind.data_end_row {
+        if let Some(cell) = sh.cell(CellRef::new(row, item_col))
+            && let gridcraft_engine::core::Value::Text(s) = &cell.value
+        {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                all_items.push(elide_text(trimmed, 26));
+            }
+        }
+    }
+    let sample_items = if all_items.len() <= 6 {
+        all_items
+    } else {
+        let mut out = Vec::with_capacity(6);
+        out.extend(all_items.iter().take(3).cloned());
+        out.push("...".into());
+        out.extend(all_items[all_items.len() - 2..].iter().cloned());
+        out
+    };
+
+    let mut categories = Vec::new();
+    if let Some(&cat_col) = text_cols.get(1) {
+        let mut uniq = Vec::new();
+        for row in ind.data_start_row..=ind.data_end_row {
+            if let Some(cell) = sh.cell(CellRef::new(row, cat_col))
+                && let gridcraft_engine::core::Value::Text(s) = &cell.value
+            {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && !uniq.iter().any(|u: &String| u.eq_ignore_ascii_case(trimmed)) {
+                    uniq.push(elide_text(trimmed, 22));
+                }
+            }
+        }
+        if uniq.len() <= 6 {
+            categories = uniq;
+        } else {
+            categories.extend(uniq.iter().take(4).cloned());
+            categories.push("...".into());
+            categories.extend(uniq[uniq.len() - 2..].iter().cloned());
+        }
+    }
+
+    (sample_items, categories)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn range_overlap_area(a: RangeRef, b: RangeRef) -> u64 {
+    let r0 = a.start.row.max(b.start.row);
+    let r1 = a.end.row.min(b.end.row);
+    let c0 = a.start.col.max(b.start.col);
+    let c1 = a.end.col.min(b.end.col);
+    if r0 <= r1 && c0 <= c1 { u64::from(r1 - r0 + 1) * u64::from(c1 - c0 + 1) } else { 0 }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn find_matching_provenance(list: &[TableProvenance], sheet_uid: u64, range: RangeRef) -> Option<&TableProvenance> {
+    if let Some(exact) = list.iter().find(|p| p.sheet_uid == sheet_uid && p.range == range) {
+        return Some(exact);
+    }
+    list.iter()
+        .filter(|p| p.sheet_uid == sheet_uid)
+        .filter_map(|p| {
+            let area = range_overlap_area(p.range, range);
+            (area > 0).then_some((area, p))
+        })
+        .max_by_key(|(area, p)| (*area, p.last_turn))
+        .map(|(_, p)| p)
+}
+
+/// Snapshot every table across all sheets before an AI turn runs so end-of-turn diffing can
+/// automatically classify creations, merges/combinations, copies, and row expansions.
+#[cfg(not(target_arch = "wasm32"))]
+fn snapshot_tables_before_turn_on_app(app: &mut SheetApp) {
+    let Ok(doc) = app.session.doc() else {
+        app.ai_agent.pre_turn_tables.clear();
+        return;
+    };
+    let mut snaps = Vec::new();
+    for sh in &doc.wb.sheets {
+        let uid = sh.uid.get();
+        for ind in detect_sheet_table_indicators(sh) {
+            let data_rows = if ind.data_end_row >= ind.data_start_row { (ind.data_end_row - ind.data_start_row + 1) as usize } else { 0 };
+            let title = (!ind.name.eq_ignore_ascii_case(&format!("Table {}", ind.index))).then(|| ind.name.clone());
+            snaps.push(PreTurnTableSnap {
+                sheet_uid: uid,
+                range: ind.range,
+                title,
+                headers: ind.headers.clone(),
+                sample_items: collect_table_item_labels(sh, &ind, 24),
+                data_rows,
+            });
+        }
+    }
+    app.ai_agent.pre_turn_tables = snaps;
+}
+
+/// Diff pre-turn and post-turn tables across every sheet to maintain hidden `TableProvenance`
+/// metadata (`created`, `merged/combined from previous tables`, `copied from ...`, `expanded`).
+#[cfg(not(target_arch = "wasm32"))]
+fn record_turn_table_metadata_on_app(app: &mut SheetApp, user_prompt: &str) -> usize {
+    let cur_tables: Vec<(u64, SheetTableIndicator, Vec<String>, usize)> = {
+        let Ok(doc) = app.session.doc() else {
+            return 0;
+        };
+        let mut out = Vec::new();
+        for sh in &doc.wb.sheets {
+            let uid = sh.uid.get();
+            for ind in detect_sheet_table_indicators(sh) {
+                let items = collect_table_item_labels(sh, &ind, 32);
+                let data_rows = if ind.data_end_row >= ind.data_start_row { (ind.data_end_row - ind.data_start_row + 1) as usize } else { 0 };
+                out.push((uid, ind, items, data_rows));
+            }
+        }
+        out
+    };
+
+    app.ai_agent.turn_counter = app.ai_agent.turn_counter.saturating_add(1);
+    let turn = app.ai_agent.turn_counter;
+    let short_prompt = elide_text(user_prompt.trim(), 72);
+    let prompt_is_merge = prompt_wants_merge_tables(user_prompt);
+    let pre_snaps = std::mem::take(&mut app.ai_agent.pre_turn_tables);
+    let mut updated_prov = app.ai_agent.table_provenance.clone();
+
+    let mut sheet_uids: Vec<u64> = cur_tables.iter().map(|(u, _, _, _)| *u).collect();
+    sheet_uids.sort_unstable();
+    sheet_uids.dedup();
+
+    for uid in sheet_uids {
+        let pre_on_sheet: Vec<&PreTurnTableSnap> = pre_snaps.iter().filter(|s| s.sheet_uid == uid).collect();
+        let cur_on_sheet: Vec<&(u64, SheetTableIndicator, Vec<String>, usize)> = cur_tables.iter().filter(|(u, _, _, _)| *u == uid).collect();
+        let vanished_pre: Vec<&PreTurnTableSnap> = pre_on_sheet
+            .iter()
+            .copied()
+            .filter(|pre| !cur_on_sheet.iter().any(|(_, cur, _, _)| range_overlap_area(pre.range, cur.range) > 0))
+            .collect();
+
+        for (_, ind, cur_items, cur_rows) in &cur_on_sheet {
+            let cur_rows = *cur_rows;
+            let prev_opt = pre_on_sheet
+                .iter()
+                .copied()
+                .filter_map(|pre| {
+                    let area = range_overlap_area(pre.range, ind.range);
+                    (area > 0).then_some((area, pre))
+                })
+                .max_by_key(|(area, _)| *area)
+                .map(|(_, pre)| pre);
+
+            let absorbed_vanished: Vec<&PreTurnTableSnap> = vanished_pre
+                .iter()
+                .copied()
+                .filter(|v| v.sample_items.iter().any(|vi| cur_items.iter().any(|ci| ci.eq_ignore_ascii_case(vi))))
+                .collect();
+
+            let existing_idx = updated_prov
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.sheet_uid == uid)
+                .filter_map(|(i, p)| {
+                    let area = range_overlap_area(p.range, ind.range);
+                    (area > 0).then_some((area, p.last_turn, i))
+                })
+                .max_by_key(|(area, lt, _)| (*area, *lt))
+                .map(|(_, _, i)| i);
+
+            let already_tagged_this_turn = existing_idx.is_some_and(|i| updated_prov[i].last_turn == turn);
+            if already_tagged_this_turn {
+                if let Some(i) = existing_idx {
+                    updated_prov[i].range = ind.range;
+                    if !short_prompt.is_empty() {
+                        updated_prov[i].last_prompt = short_prompt.clone();
+                    }
+                }
+                continue;
+            }
+
+            let grew = prev_opt.is_some_and(|p| cur_rows > p.data_rows);
+            let table_count_shrank = pre_on_sheet.len() > cur_on_sheet.len();
+            let detected_merge = (!absorbed_vanished.is_empty() && (grew || prev_opt.is_none()))
+                || (prompt_is_merge && (grew || (prev_opt.is_none() && pre_on_sheet.len() >= 2) || (table_count_shrank && cur_rows >= 4)));
+
+            if detected_merge {
+                let mut source_hints = Vec::new();
+                if let Some(prev) = prev_opt {
+                    let hint = prev
+                        .title
+                        .clone()
+                        .or_else(|| prev.sample_items.first().cloned())
+                        .or_else(|| prev.headers.first().cloned())
+                        .unwrap_or_else(|| prev.range.a1());
+                    source_hints.push(hint);
+                }
+                for v in if !absorbed_vanished.is_empty() { &absorbed_vanished } else { &vanished_pre } {
+                    let hint = v
+                        .title
+                        .clone()
+                        .or_else(|| v.sample_items.first().cloned())
+                        .or_else(|| v.headers.first().cloned())
+                        .unwrap_or_else(|| v.range.a1());
+                    if !source_hints.iter().any(|h| h.eq_ignore_ascii_case(&hint)) {
+                        source_hints.push(hint);
+                    }
+                }
+                let src_detail = if source_hints.is_empty() { String::new() } else { format!(" ({})", source_hints.join(" + ")) };
+                let origin = format!("merged/combined from previous tables{src_detail} (turn #{turn})");
+                let step = if short_prompt.is_empty() {
+                    format!("turn #{turn}: merged/combined{src_detail}")
+                } else {
+                    format!("turn #{turn}: merged/combined ({short_prompt})")
+                };
+                if let Some(i) = existing_idx {
+                    updated_prov[i].range = ind.range;
+                    updated_prov[i].origin = origin;
+                    updated_prov[i].last_prompt = short_prompt.clone();
+                    updated_prov[i].last_turn = turn;
+                    updated_prov[i].history.push(step);
+                    if updated_prov[i].history.len() > 4 {
+                        let drop_n = updated_prov[i].history.len() - 4;
+                        updated_prov[i].history.drain(0..drop_n);
+                    }
+                } else {
+                    updated_prov.push(TableProvenance {
+                        sheet_uid: uid,
+                        range: ind.range,
+                        origin,
+                        last_prompt: short_prompt.clone(),
+                        history: vec![step],
+                        last_turn: turn,
+                    });
+                }
+            } else if let Some(prev) = prev_opt {
+                let modified = prev.range != ind.range || prev.data_rows != cur_rows || prev.sample_items != *cur_items;
+                if modified {
+                    let step = if cur_rows != prev.data_rows {
+                        format!("turn #{turn}: rows {}->{} ({short_prompt})", prev.data_rows, cur_rows)
+                    } else {
+                        format!("turn #{turn}: updated ({short_prompt})")
+                    };
+                    if let Some(i) = existing_idx {
+                        updated_prov[i].range = ind.range;
+                        updated_prov[i].last_prompt = short_prompt.clone();
+                        updated_prov[i].last_turn = turn;
+                        updated_prov[i].history.push(step);
+                        if updated_prov[i].history.len() > 4 {
+                            let drop_n = updated_prov[i].history.len() - 4;
+                            updated_prov[i].history.drain(0..drop_n);
+                        }
+                    } else {
+                        updated_prov.push(TableProvenance {
+                            sheet_uid: uid,
+                            range: ind.range,
+                            origin: format!("existing table updated (turn #{turn})"),
+                            last_prompt: short_prompt.clone(),
+                            history: vec![step],
+                            last_turn: turn,
+                        });
+                    }
+                } else if let Some(i) = existing_idx {
+                    updated_prov[i].range = ind.range;
+                }
+            } else {
+                let origin =
+                    if short_prompt.is_empty() { format!("created (turn #{turn})") } else { format!("created (turn #{turn}: '{short_prompt}')") };
+                let step = format!("turn #{turn}: created ({short_prompt})");
+                if let Some(i) = existing_idx {
+                    updated_prov[i].range = ind.range;
+                    updated_prov[i].origin = origin;
+                    updated_prov[i].last_prompt = short_prompt.clone();
+                    updated_prov[i].last_turn = turn;
+                    updated_prov[i].history.push(step);
+                    if updated_prov[i].history.len() > 4 {
+                        let drop_n = updated_prov[i].history.len() - 4;
+                        updated_prov[i].history.drain(0..drop_n);
+                    }
+                } else {
+                    updated_prov.push(TableProvenance {
+                        sheet_uid: uid,
+                        range: ind.range,
+                        origin,
+                        last_prompt: short_prompt.clone(),
+                        history: vec![step],
+                        last_turn: turn,
+                    });
+                }
+            }
+        }
+    }
+
+    // Prune provenance for tables that no longer exist on any sheet.
+    updated_prov.retain(|p| cur_tables.iter().any(|(u, ind, _, _)| *u == p.sheet_uid && range_overlap_area(p.range, ind.range) > 0));
+    app.ai_agent.table_provenance = updated_prov;
+    app.ai_agent.table_provenance.len()
+}
+
+/// Match a table selector (`2`, `"Table 2"`, `"kedua"`, `"gabungan"`, `"merged"`, `"biru kanan"`,
+/// `"buah"`, or any title/header/item/provenance description) using rich hidden table metadata.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_table_selector(
+    wb: &gridcraft_engine::model::Workbook,
+    sh: &gridcraft_engine::model::Sheet,
+    provenance: &[TableProvenance],
+    selector: &Value,
+) -> Option<SheetTableIndicator> {
     let tables = detect_sheet_table_indicators(sh);
     if tables.is_empty() {
         return None;
@@ -3849,7 +4335,7 @@ fn resolve_table_selector_on_sheet(sh: &gridcraft_engine::model::Sheet, selector
         return None;
     }
     let low = raw.to_ascii_lowercase();
-    // Parse explicit index forms: "2", "Table 2", "Tabel 2", "T2", "#2", "kedua", "second", etc.
+    // 1. Explicit numeric / ordinal forms ("2", "Table 2", "Tabel 2", "T2", "#2", "kedua", "second", etc.).
     let ordinal_idx: Option<usize> = match low.as_str() {
         "first" | "pertama" | "ke-1" | "ke 1" => Some(1),
         "second" | "kedua" | "ke-2" | "ke 2" => Some(2),
@@ -3874,21 +4360,150 @@ fn resolve_table_selector_on_sheet(sh: &gridcraft_engine::model::Sheet, selector
     {
         return Some(found.clone());
     }
-    // Exact or substring match against table name, display label, range, or headers.
+    // 2. Exact match on table name, display label, or A1 range.
     if let Some(found) = tables
         .iter()
         .find(|t| t.name.eq_ignore_ascii_case(raw) || t.display_label.eq_ignore_ascii_case(raw) || t.range.a1().eq_ignore_ascii_case(raw))
     {
         return Some(found.clone());
     }
-    tables.into_iter().find(|t| {
-        t.name.to_ascii_lowercase().contains(&low)
-            || t.display_label.to_ascii_lowercase().contains(&low)
-            || t.headers.iter().any(|h| h.to_ascii_lowercase().contains(&low))
-    })
+
+    // 3. Semantic hidden-metadata scoring (provenance/origin, header color, position, title, headers, items, categories).
+    let uid = sh.uid.get();
+    let max_turn = tables.iter().filter_map(|t| find_matching_provenance(provenance, uid, t.range).map(|p| p.last_turn)).max().unwrap_or(0);
+
+    let wants_merged = ["gabung", "gabungan", "satukan", "kombinasi", "merge", "merged", "combine", "combined"].iter().any(|k| low.contains(k));
+    let wants_copied = ["salin", "salinan", "copy", "copied"].iter().any(|k| low.contains(k));
+    let wants_latest = ["terbaru", "baru", "latest", "newest", "recent"].iter().any(|k| low.contains(k));
+
+    let wanted_color: Option<&str> = if low.contains("hijau") || low.contains("green") {
+        Some("green")
+    } else if low.contains("biru") || low.contains("blue") {
+        Some("blue")
+    } else if low.contains("ungu") || low.contains("purple") {
+        Some("purple")
+    } else if low.contains("pink") || low.contains("merah muda") {
+        Some("pink")
+    } else if low.contains("merah") || low.contains("red") {
+        Some("red")
+    } else if low.contains("oranye") || low.contains("jingga") || low.contains("orange") {
+        Some("orange")
+    } else if low.contains("kuning") || low.contains("yellow") {
+        Some("yellow")
+    } else if low.contains("toska") || low.contains("teal") || low.contains("cyan") {
+        Some("teal")
+    } else if low.contains("abu") || low.contains("gray") || low.contains("grey") {
+        Some("gray")
+    } else {
+        None
+    };
+
+    let wanted_pos: Option<&str> = if low.contains("kiri") || low.contains("left") {
+        Some("left")
+    } else if low.contains("kanan") || low.contains("right") {
+        Some("right")
+    } else if low.contains("atas") || low.contains("top") {
+        Some("top")
+    } else if low.contains("bawah") || low.contains("bottom") {
+        Some("bottom")
+    } else if low.contains("tengah") || low.contains("middle") {
+        Some("middle")
+    } else {
+        None
+    };
+
+    let stopwords = [
+        "table",
+        "tabel",
+        "yang",
+        "dari",
+        "sebelumnya",
+        "sebelum",
+        "the",
+        "of",
+        "from",
+        "di",
+        "pada",
+        "ini",
+        "itu",
+        "ke",
+        "dan",
+        "atau",
+        "nya",
+        "sebelah",
+        "bagian",
+        "warna",
+        "berwarna",
+    ];
+    let tokens: Vec<String> =
+        low.split(|c: char| !c.is_alphanumeric() && c != '-').filter(|w| w.len() >= 2 && !stopwords.contains(w)).map(str::to_string).collect();
+
+    let mut best: Option<(i32, SheetTableIndicator)> = None;
+    for t in &tables {
+        let mut score = 0i32;
+        let prov = find_matching_provenance(provenance, uid, t.range);
+        let pos = table_spatial_position(t, &tables);
+        let color_lbl = table_header_color_label(wb, sh, t).unwrap_or_default().to_ascii_lowercase();
+        let (items, categories) = extract_table_items_and_categories(sh, t);
+
+        if wants_merged
+            && prov.is_some_and(|p| {
+                let orig = p.origin.to_ascii_lowercase();
+                orig.contains("merged") || orig.contains("combined") || p.history.iter().any(|h| h.to_ascii_lowercase().contains("merged"))
+            })
+        {
+            score += 120;
+        }
+        if wants_copied && prov.is_some_and(|p| p.origin.to_ascii_lowercase().contains("copied")) {
+            score += 110;
+        }
+        if wants_latest && max_turn > 0 && prov.is_some_and(|p| p.last_turn == max_turn) {
+            score += 70;
+        }
+        if let Some(wc) = wanted_color
+            && color_lbl.starts_with(wc)
+        {
+            score += 60;
+        }
+        if let Some(wp) = wanted_pos
+            && pos.contains(wp)
+        {
+            score += 50;
+        }
+
+        let name_low = t.name.to_ascii_lowercase();
+        let disp_low = t.display_label.to_ascii_lowercase();
+        if name_low.contains(&low) || disp_low.contains(&low) {
+            score += 80;
+        }
+        for tok in &tokens {
+            if name_low.contains(tok) {
+                score += 45;
+            }
+            if t.headers.iter().any(|h| h.to_ascii_lowercase().contains(tok)) {
+                score += 35;
+            }
+            if items.iter().any(|it| it.to_ascii_lowercase().contains(tok)) || categories.iter().any(|ct| ct.to_ascii_lowercase().contains(tok)) {
+                score += 30;
+            }
+            if let Some(p) = prov
+                && (p.origin.to_ascii_lowercase().contains(tok)
+                    || p.last_prompt.to_ascii_lowercase().contains(tok)
+                    || p.history.iter().any(|h| h.to_ascii_lowercase().contains(tok)))
+            {
+                score += 25;
+            }
+        }
+
+        if score > 0 && best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+            best = Some((score, t.clone()));
+        }
+    }
+    best.map(|(_, ind)| ind)
 }
 
-/// Build a full cross-sheet inventory of every sheet and its 2D table indicators (`Table 1`, `Table 2`, …).
+/// Build a full cross-sheet inventory of every sheet and its hidden semantic table metadata
+/// (title, position, header color, columns, sample items, categories, and tracked provenance/history).
 #[cfg(not(target_arch = "wasm32"))]
 fn workbook_tables_json_on_app(app: &SheetApp) -> Value {
     let Ok(doc) = app.session.doc() else {
@@ -3898,19 +4513,28 @@ fn workbook_tables_json_on_app(app: &SheetApp) -> Value {
     let active_name = doc.wb.sheet(active_idx).map(|s| s.name.clone()).unwrap_or_default();
     let mut sheets_out = Vec::with_capacity(doc.wb.sheets.len());
     for (idx, sh) in doc.wb.sheets.iter().enumerate() {
+        let uid = sh.uid.get();
         let indicators = detect_sheet_table_indicators(sh);
         let quoted_sh = gridcraft_engine::formula::quote_sheet(&sh.name);
         let tables_json: Vec<Value> = indicators
             .iter()
             .map(|t| {
                 let data_rows = if t.data_end_row >= t.data_start_row { (t.data_end_row - t.data_start_row + 1) as usize } else { 0 };
+                let title = (!t.name.eq_ignore_ascii_case(&format!("Table {}", t.index))).then(|| t.name.clone());
+                let position = table_spatial_position(t, &indicators);
+                let header_color = table_header_color_label(&doc.wb, sh, t);
+                let (sample_items, categories) = extract_table_items_and_categories(sh, t);
+                let prov = find_matching_provenance(&app.ai_agent.table_provenance, uid, t.range);
                 json!({
                     "index": t.index,
                     "id": format!("Table {}", t.index),
                     "name": t.name,
+                    "title": title,
                     "displayLabel": t.display_label,
                     "range": t.range.a1(),
                     "sheetRange": format!("{quoted_sh}!{}", t.range.a1()),
+                    "position": position,
+                    "headerColor": header_color,
                     "headerRow": t.header_row.map(|r| r + 1),
                     "dataStartRow": t.data_start_row + 1,
                     "dataEndRow": t.data_end_row + 1,
@@ -3918,13 +4542,18 @@ fn workbook_tables_json_on_app(app: &SheetApp) -> Value {
                     "totalsRow": t.totals_row.map(|r| r + 1),
                     "hasTotals": t.totals_row.is_some(),
                     "headers": t.headers,
+                    "sampleItems": sample_items,
+                    "categories": categories,
+                    "origin": prov.map(|p| p.origin.as_str()),
+                    "history": prov.map(|p| p.history.clone()).unwrap_or_default(),
+                    "lastTurn": prov.map(|p| p.last_turn).unwrap_or(0),
                     "isFormal": t.is_formal,
                 })
             })
             .collect();
         sheets_out.push(json!({
             "index": idx,
-            "uid": sh.uid.get(),
+            "uid": uid,
             "name": sh.name,
             "active": idx == active_idx,
             "usedRange": sh.used_range().map(|r| r.a1()),
@@ -3972,13 +4601,14 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
     struct CopiedBlock {
         label: String,
         src_range: RangeRef,
+        src_origin: Option<String>,
         cells: Vec<(u32, u32, gridcraft_engine::model::Cell)>,
         col_widths: Vec<(u32, f32)>,
         row_heights: Vec<(u32, f32)>,
         merges: Vec<RangeRef>,
     }
 
-    let (src_sheet_name, dst_sheet_idx, dst_sheet_name, start_anchor, blocks) = {
+    let (src_sheet_name, dst_sheet_idx, dst_sheet_uid, dst_sheet_name, dst_was_non_empty, active_is_dst, start_anchor, blocks) = {
         let doc = app.session.doc().map_err(|e| e.to_string())?;
         let wb = &doc.wb;
         let active_idx = wb.active_sheet();
@@ -4016,6 +4646,9 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
 
         let src_sh = wb.sheet(src_idx).ok_or_else(|| "source sheet unavailable".to_string())?;
         let dst_sh = wb.sheet(dst_idx).ok_or_else(|| "target sheet unavailable".to_string())?;
+        let src_uid = src_sh.uid.get();
+        let dst_uid = dst_sh.uid.get();
+        let dst_was_non_empty = dst_sh.used_range().is_some();
 
         // Resolve which source ranges to copy: `tables` array, single `table`, explicit `source_range`, or all tables on `src_sh`.
         let mut selected: Vec<(String, RangeRef)> = Vec::new();
@@ -4023,7 +4656,7 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
             && !arr.is_empty()
         {
             for item in arr {
-                let ind = resolve_table_selector_on_sheet(src_sh, item).ok_or_else(|| {
+                let ind = resolve_table_selector(wb, src_sh, &app.ai_agent.table_provenance, item).ok_or_else(|| {
                     let avail = detect_sheet_table_indicators(src_sh)
                         .into_iter()
                         .map(|t| format!("{} ({})", t.display_label, t.range.a1()))
@@ -4038,7 +4671,7 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
                 selected.push((ind.display_label, ind.range));
             }
         } else if let Some(single) = params.get("table") {
-            let ind = resolve_table_selector_on_sheet(src_sh, single).ok_or_else(|| {
+            let ind = resolve_table_selector(wb, src_sh, &app.ai_agent.table_provenance, single).ok_or_else(|| {
                 let avail = detect_sheet_table_indicators(src_sh)
                     .into_iter()
                     .map(|t| format!("{} ({})", t.display_label, t.range.a1()))
@@ -4080,6 +4713,7 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
 
         let mut blocks = Vec::with_capacity(selected.len());
         for (label, src_range) in selected {
+            let src_origin = find_matching_provenance(&app.ai_agent.table_provenance, src_uid, src_range).map(|p| p.origin.clone());
             let mut cells = Vec::new();
             for r in src_range.start.row..=src_range.end.row {
                 for c in src_range.start.col..=src_range.end.col {
@@ -4111,15 +4745,16 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
                         && m.end.col <= src_range.end.col
                 })
                 .collect();
-            blocks.push(CopiedBlock { label, src_range, cells, col_widths, row_heights, merges });
+            blocks.push(CopiedBlock { label, src_range, src_origin, cells, col_widths, row_heights, merges });
         }
 
-        (src_sh.name.clone(), dst_idx, dst_sh.name.clone(), start_anchor, blocks)
+        (src_sh.name.clone(), dst_idx, dst_uid, dst_sh.name.clone(), dst_was_non_empty, dst_idx == active_idx, start_anchor, blocks)
     };
 
     // Phase 2: Write blocks onto target sheet inside one Undo group and recalculate.
     let group_token = app.session.group_begin("Copy Table").ok();
     let mut copied_summary = Vec::new();
+    let mut copied_ranges: Vec<(RangeRef, String, Option<String>)> = Vec::new();
     {
         let doc = app.session.doc_mut().map_err(|e| e.to_string())?;
         let wb = Arc::make_mut(&mut doc.wb);
@@ -4170,6 +4805,7 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
                 CellRef::new(cursor_row, cursor_col),
                 CellRef::new(cursor_row + blk.src_range.height().saturating_sub(1), cursor_col + blk.src_range.width().saturating_sub(1)),
             );
+            copied_ranges.push((dst_range, blk.label.clone(), blk.src_origin.clone()));
             copied_summary.push(json!({
                 "table": blk.label,
                 "from": format!("{}!{}", gridcraft_engine::formula::quote_sheet(&src_sheet_name), blk.src_range.a1()),
@@ -4187,7 +4823,29 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
     if let Some(tok) = group_token {
         let _ = app.session.group_end(tok);
     }
-    app.ai_agent.table_indicators_cache = None;
+
+    // Record hidden provenance for each copied table (preserving merged origin note if source was merged).
+    let next_turn = app.ai_agent.turn_counter.saturating_add(1);
+    for (dst_range, lbl, src_origin) in &copied_ranges {
+        let origin = match src_origin {
+            Some(so) if so.to_ascii_lowercase().contains("merged") || so.to_ascii_lowercase().contains("combined") => {
+                format!("copied from {src_sheet_name} ({lbl}; originally {so})")
+            }
+            _ => format!("copied from {src_sheet_name} ({lbl})"),
+        };
+        app.ai_agent.table_provenance.retain(|p| !(p.sheet_uid == dst_sheet_uid && range_overlap_area(p.range, *dst_range) > 0));
+        app.ai_agent.table_provenance.push(TableProvenance {
+            sheet_uid: dst_sheet_uid,
+            range: *dst_range,
+            origin: origin.clone(),
+            last_prompt: elide_text(&app.ai_agent.last_user_prompt, 72),
+            history: vec![format!("turn #{next_turn}: {origin}")],
+            last_turn: next_turn,
+        });
+        if dst_was_non_empty && active_is_dst {
+            reconcile_table_styles_on_app(app, Some(*dst_range));
+        }
+    }
 
     Ok(json!({
         "sourceSheet": src_sheet_name,
@@ -4920,11 +5578,14 @@ fn row_looks_like_total_style(wb: &gridcraft_engine::model::Workbook, sh: &gridc
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_reconcile_table_block(sh: &gridcraft_engine::model::Sheet, written: Option<RangeRef>) -> Option<RangeRef> {
-    let used = sh.used_range()?;
+fn resolve_reconcile_table_blocks(sh: &gridcraft_engine::model::Sheet, written: Option<RangeRef>) -> Vec<RangeRef> {
+    let Some(used) = sh.used_range() else {
+        return Vec::new();
+    };
     let cell_has_content = |r: u32, c: u32| sh.cell(CellRef::new(r, c)).is_some_and(|cell| !cell.value.is_empty() || cell.formula.is_some());
+    let mut out: Vec<RangeRef> = Vec::new();
 
-    // If a formal Excel table overlaps or sits right above `written`, include contiguous rows appended below it.
+    // Include any formal Excel table touched/overlapped by `written` (expanding contiguous rows appended below it).
     if let Some(wr) = written {
         for ft in &sh.tables {
             let cols_overlap = wr.start.col <= ft.range.end.col && wr.end.col >= ft.range.start.col;
@@ -4936,7 +5597,10 @@ fn resolve_reconcile_table_block(sh: &gridcraft_engine::model::Sheet, written: O
                     end_row = r;
                     r += 1;
                 }
-                return Some(RangeRef::new(ft.range.start, CellRef::new(end_row, ft.range.end.col)));
+                let range = RangeRef::new(ft.range.start, CellRef::new(end_row, ft.range.end.col));
+                if !out.contains(&range) {
+                    out.push(range);
+                }
             }
         }
     }
@@ -4945,32 +5609,62 @@ fn resolve_reconcile_table_block(sh: &gridcraft_engine::model::Sheet, written: O
     if let Some(wr) = written {
         let expanded =
             RangeRef::new(CellRef::new(wr.start.row.saturating_sub(1), wr.start.col), CellRef::new(wr.end.row.saturating_add(1), wr.end.col));
-        if let Some((r, _, _)) = blocks.iter().find(|(br, _, _)| ranges_intersect(*br, expanded)) {
-            return Some(*r);
+        for (br, _, _) in blocks {
+            if ranges_intersect(br, expanded) && !out.iter().any(|existing| ranges_intersect(*existing, br)) {
+                out.push(br);
+            }
+        }
+    } else {
+        for (br, _, _) in blocks {
+            if !out.contains(&br) {
+                out.push(br);
+            }
         }
     }
-    blocks.first().map(|(r, _, _)| *r)
+    out
 }
 
-/// Reconcile stale table row styles after value writes (`write_range`, `set_cell`, `range.setValues`):
+/// Reconcile stale table row styles across one or all affected tables on the active sheet after
+/// value writes, pastes, or table merges (`write_range`, `set_cell`, `range.setValues`, `edit.paste`):
 /// - Never alters custom header row styles.
 /// - Clears stale bold / double-border / tall-row-height formatting from rows that used to be a
-///   `TOTAL` row and were overwritten by newly appended line items (e.g. adding 5 products after 10).
+///   `TOTAL` row and were overwritten by newly appended line items (e.g. adding 5 products after 10,
+///   or merging two tables into Table 2).
 /// - Propagates existing column formats, alignment, borders, zebra fills, and row heights to newly
 ///   appended unstyled line items.
 /// - Styles any moved/new `GrandTotal` (or `Subtotal`) row using the previous total row's style
-///   (preserving custom fills/borders/fonts) or a crisp bold + top-thin/bottom-double fallback.
+///   (preserving custom fills/borders/fonts) or a crisp bold + thin subtle slate fallback.
 /// - Extends active `AutoFilter`, formal `Table`, and `CondFormat` ranges to cover the new rows.
 #[cfg(not(target_arch = "wasm32"))]
 fn reconcile_table_styles_on_app(app: &mut SheetApp, written_range: Option<RangeRef>) -> bool {
-    use gridcraft_engine::model::{BorderLine, BorderStyle, Color, Style, StyleId};
-
     let bp_opt = app.ai_agent.table_blueprint.clone();
     let Ok(doc) = app.session.doc_mut() else {
         return false;
     };
     let wb = Arc::make_mut(&mut doc.wb);
     let active_idx = wb.active_sheet();
+    let target_blocks = wb.sheet(active_idx).map(|sh| resolve_reconcile_table_blocks(sh, written_range)).unwrap_or_default();
+    let mut any_changed = false;
+    for block_range in target_blocks {
+        if reconcile_single_table_block_on_wb(wb, active_idx, bp_opt.as_ref(), block_range, written_range) {
+            any_changed = true;
+        }
+    }
+    if any_changed {
+        doc.revision = doc.revision.wrapping_add(1);
+    }
+    any_changed
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reconcile_single_table_block_on_wb(
+    wb: &mut gridcraft_engine::model::Workbook,
+    active_idx: usize,
+    bp_opt: Option<&TableStyleBlueprint>,
+    block_range: RangeRef,
+    written_range: Option<RangeRef>,
+) -> bool {
+    use gridcraft_engine::model::{BorderLine, BorderStyle, Color, Style, StyleId};
 
     // --- Phase 1: Inspect the active sheet (immutable borrow) and compute target styles ---
     struct Plan {
@@ -4995,9 +5689,6 @@ fn reconcile_table_styles_on_app(app: &mut SheetApp, written_range: Option<Range
         let Some(sh) = wb.sheet(active_idx) else {
             return false;
         };
-        let Some(block_range) = resolve_reconcile_table_block(sh, written_range) else {
-            return false;
-        };
         if block_range.height() < 3 || block_range.width() < 2 {
             return false;
         }
@@ -5005,7 +5696,7 @@ fn reconcile_table_styles_on_app(app: &mut SheetApp, written_range: Option<Range
         let c1 = block_range.end.col;
         let ncols = (c1 - c0 + 1) as usize;
 
-        let matching_bp = bp_opt.as_ref().filter(|bp| {
+        let matching_bp = bp_opt.filter(|bp| {
             bp.orig_range.start.col == c0
                 && bp.orig_range.end.col == c1
                 && bp.orig_range.start.row == block_range.start.row
@@ -5141,6 +5832,9 @@ fn reconcile_table_styles_on_app(app: &mut SheetApp, written_range: Option<Range
         let last_grand_total_row =
             roles.iter().rposition(|r| *r == crate::ai_tools::ReportRowRole::GrandTotal).map(|idx| data_start_row + idx as u32);
 
+        let subtle_total_line = BorderLine { style: BorderStyle::Thin, color: Color::rgb(0x94, 0xA3, 0xB8) };
+        let subtle_sub_line = BorderLine { style: BorderStyle::Thin, color: Color::rgb(0xCB, 0xD5, 0xE1) };
+
         let (total_styles, total_row_size) = if let Some((mut proto, proto_size)) = total_proto {
             for (ci, st) in proto.iter_mut().enumerate() {
                 st.font.bold = true;
@@ -5163,8 +5857,8 @@ fn reconcile_table_styles_on_app(app: &mut SheetApp, written_range: Option<Range
                 .map(|base| {
                     let mut st = base.clone();
                     st.font.bold = true;
-                    st.borders.top = BorderLine::thin();
-                    st.borders.bottom = BorderLine { style: BorderStyle::Double, color: Color::Auto };
+                    st.borders.top = subtle_total_line;
+                    st.borders.bottom = subtle_total_line;
                     st
                 })
                 .collect();
@@ -5177,8 +5871,8 @@ fn reconcile_table_styles_on_app(app: &mut SheetApp, written_range: Option<Range
             .map(|base| {
                 let mut st = base.clone();
                 st.font.bold = true;
-                st.borders.top = BorderLine::thin();
-                st.borders.bottom = BorderLine::thin();
+                st.borders.top = subtle_sub_line;
+                st.borders.bottom = subtle_sub_line;
                 st
             })
             .collect();
@@ -5387,9 +6081,6 @@ fn reconcile_table_styles_on_app(app: &mut SheetApp, written_range: Option<Range
     }
 
     let _ = plan.roles.len();
-    if changed {
-        doc.revision = doc.revision.wrapping_add(1);
-    }
     changed
 }
 
@@ -5660,7 +6351,9 @@ impl TurnContext {
     }
 }
 
-/// Format a compact, crystal-clear cross-sheet inventory of every sheet and its 2D tables (`Table 1`, `Table 2`, …).
+/// Format a compact, information-dense cross-sheet inventory of every sheet and its hidden semantic
+/// table metadata (title, spatial position, header color, columns, sample items, categories, and
+/// tracked origin/history) strictly for the LLM — nothing is rendered on the spreadsheet grid.
 #[cfg(not(target_arch = "wasm32"))]
 fn format_workbook_tables_digest(wb_tables: &Value) -> String {
     let Some(sheets) = wb_tables.get("sheets").and_then(Value::as_array) else {
@@ -5669,7 +6362,9 @@ fn format_workbook_tables_digest(wb_tables: &Value) -> String {
     if sheets.is_empty() {
         return String::new();
     }
-    let mut out = String::from("=== WORKBOOK SHEETS & TABLE INDICATORS ===\n");
+    let mut out = String::from(
+        "=== WORKBOOK SHEETS & HIDDEN TABLE METADATA (internal for AI only; users describe tables naturally by content, color, position, or origin/history) ===\n",
+    );
     for sh in sheets {
         let name = sh.get("name").and_then(Value::as_str).unwrap_or("Sheet");
         let active = sh.get("active").and_then(Value::as_bool).unwrap_or(false);
@@ -5686,11 +6381,46 @@ fn format_workbook_tables_digest(wb_tables: &Value) -> String {
                 let sheet_range = t.get("sheetRange").and_then(Value::as_str).unwrap_or("");
                 let data_rows = t.get("dataRows").and_then(Value::as_u64).unwrap_or(0);
                 let has_totals = t.get("hasTotals").and_then(Value::as_bool).unwrap_or(false);
+                let tot_txt = if has_totals { " + TOTAL" } else { "" };
+                let mut meta_parts: Vec<String> = Vec::new();
+                if let Some(pos) = t.get("position").and_then(Value::as_str)
+                    && !pos.is_empty()
+                    && pos != "only table"
+                {
+                    meta_parts.push(format!("pos={pos}"));
+                }
+                if let Some(color) = t.get("headerColor").and_then(Value::as_str)
+                    && !color.is_empty()
+                {
+                    meta_parts.push(format!("headerColor={color}"));
+                }
                 let hdrs: Vec<&str> =
                     t.get("headers").and_then(Value::as_array).map(|arr| arr.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-                let hdr_txt = if hdrs.is_empty() { String::new() } else { format!(" cols=[{}]", hdrs.join(", ")) };
-                let tot_txt = if has_totals { " + TOTAL" } else { "" };
-                out.push_str(&format!("  * {label} @ {sheet_range} ({data_rows} rows{tot_txt}){hdr_txt}\n"));
+                if !hdrs.is_empty() {
+                    meta_parts.push(format!("cols=[{}]", hdrs.join(", ")));
+                }
+                let items: Vec<&str> =
+                    t.get("sampleItems").and_then(Value::as_array).map(|arr| arr.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                if !items.is_empty() {
+                    meta_parts.push(format!("items=[{}]", items.join(", ")));
+                }
+                let cats: Vec<&str> =
+                    t.get("categories").and_then(Value::as_array).map(|arr| arr.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                if !cats.is_empty() {
+                    meta_parts.push(format!("categories=[{}]", cats.join(", ")));
+                }
+                if let Some(origin) = t.get("origin").and_then(Value::as_str)
+                    && !origin.is_empty()
+                {
+                    meta_parts.push(format!("origin=\"{origin}\""));
+                }
+                let hist: Vec<&str> =
+                    t.get("history").and_then(Value::as_array).map(|arr| arr.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                if hist.len() > 1 {
+                    meta_parts.push(format!("history=[{}]", hist.join("; ")));
+                }
+                let meta_suffix = if meta_parts.is_empty() { String::new() } else { format!(" | {}", meta_parts.join(" | ")) };
+                out.push_str(&format!("  * {label} @ {sheet_range} ({data_rows} rows{tot_txt}){meta_suffix}\n"));
             }
         }
     }
@@ -6446,7 +7176,20 @@ fn prompt_wants_append_chart(prompt: &str) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn prompt_wants_merge_tables(prompt: &str) -> bool {
     let low = prompt.to_ascii_lowercase();
-    low.contains("gabung") || low.contains("satukan") || low.contains("kombinasi") || low.contains("merge") || low.contains("combine")
+    low.contains("gabung")
+        || low.contains("satukan")
+        || low.contains("jadikan satu")
+        || low.contains("kombinasi")
+        || low.contains("merge")
+        || low.contains("combine")
+        || low.contains("join")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finalize_turn_table_metadata(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context, turn_ctx: &TurnContext) {
+    if turn_ctx.tool_success_count > 0 {
+        let _ = call_control(control_tx, ctx, "ai.record_turn_table_metadata", json!({"prompt": turn_ctx.user_prompt}));
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7516,9 +8259,12 @@ fn execute_mcp_tool(
                 return call_control(control_tx, ctx, "ai.deep_clear", json!({"range": r_str, "all": r_str.is_empty()}));
             }
             let written_r = if matches!(resolved.as_str(), "range.setValues" | "cell.set") { written_range_from_params(&params) } else { None };
+            let is_paste = matches!(resolved.as_str(), "edit.paste" | "home.paste" | "home.insertCopiedCells");
             let res = exec(&resolved, params).map_err(|e| format!("command `{resolved}` failed: {e}"))?;
             if let Some(r_str) = written_r {
                 let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({"range": r_str}));
+            } else if is_paste {
+                let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({}));
             }
             if !turn_ctx.full_tool_access {
                 let _ = call_control(control_tx, ctx, "ai.cleanup_orphaned_charts", json!({}));
@@ -7759,8 +8505,8 @@ impl<'a> LayoutExec<'a> {
         self.run("home.insertRows", json!({"rows": format!("{at_row}:{at_row}"), "count": count}));
     }
 
-    fn merge_across(&mut self, row: u32, last_col: &str) {
-        self.run("home.mergeCells", json!({"range": format!("A{row}:{last_col}{row}")}));
+    fn merge_across(&mut self, row: u32, first_col: &str, last_col: &str) {
+        self.run("home.mergeCells", json!({"range": format!("{first_col}{row}:{last_col}{row}")}));
     }
 
     fn row_height(&mut self, row: u32, points: f32) {
@@ -7769,6 +8515,10 @@ impl<'a> LayoutExec<'a> {
 
     fn border(&mut self, range: &str, preset: &str, style: &str) {
         self.run("home.borders", json!({"range": range, "preset": preset, "style": style}));
+    }
+
+    fn border_subtle(&mut self, range: &str, preset: &str, color: &str) {
+        self.run("home.borders", json!({"range": range, "preset": preset, "style": "thin", "color": color}));
     }
 
     fn indent(&mut self, range: &str, indent: u8) {
@@ -7811,17 +8561,21 @@ fn layout_number_columns(kinds: &[crate::ai_tools::ReportColumnKind]) -> Vec<usi
         .collect()
 }
 
-/// Apply the neutral table layout: functional borders, header styling, row hierarchy, alignment,
-/// indent, number formats, widths, row heights, frozen header and print fit.
+/// Apply clean, modern table layout: crisp thin subtle borders (no heavy thick/double black bars),
+/// header styling, row hierarchy, alignment, indent, number formats, widths, row heights, optional
+/// freeze panes (OFF by default unless `freeze_header` is true) and print fit.
 #[cfg(not(target_arch = "wasm32"))]
 fn apply_table_layout(
     exec: &mut LayoutExec,
     headers: &[String],
     data_rows: &[LayoutDataRow],
+    start_col: u32,
     header_row: u32,
     ncols: usize,
+    freeze_header: bool,
 ) -> Vec<crate::ai_tools::ReportColumnKind> {
-    let last_col = crate::ai_tools::column_letters(ncols as u32 - 1);
+    let first_col = crate::ai_tools::column_letters(start_col);
+    let last_col = crate::ai_tools::column_letters(start_col + ncols as u32 - 1);
     let last_row = data_rows.iter().map(|row| row.sheet_row).max().unwrap_or(header_row);
     let data_start = header_row + 1;
 
@@ -7835,29 +8589,28 @@ fn apply_table_layout(
 
     // The whole block is vertically centred; horizontal alignment follows the column kind so the
     // header and every cell below it form one straight vertical line.
-    exec.run("home.alignMiddle", json!({"range": format!("A{header_row}:{last_col}{last_row}")}));
-    exec.border(&format!("A{header_row}:{last_col}{last_row}"), "none", "thin");
-    exec.run("home.bold", json!({"range": format!("A{data_start}:{last_col}{last_row}"), "on": false}));
-    exec.run("home.wrapText", json!({"range": format!("A{header_row}:{last_col}{header_row}"), "on": false}));
+    exec.run("home.alignMiddle", json!({"range": format!("{first_col}{header_row}:{last_col}{last_row}")}));
+    exec.border(&format!("{first_col}{header_row}:{last_col}{last_row}"), "none", "thin");
+    exec.run("home.bold", json!({"range": format!("{first_col}{data_start}:{last_col}{last_row}"), "on": false}));
+    exec.run("home.wrapText", json!({"range": format!("{first_col}{header_row}:{last_col}{header_row}"), "on": false}));
 
-    // Header row: bold, top thin + bottom medium, height 25pt.
-    let header_range = format!("A{header_row}:{last_col}{header_row}");
+    // Header row: bold, crisp thin subtle bottom border (no heavy medium/black bars), height 25pt.
+    let header_range = format!("{first_col}{header_row}:{last_col}{header_row}");
     exec.run("home.bold", json!({"range": header_range, "on": true}));
     exec.run("home.italic", json!({"range": header_range, "on": false}));
     exec.row_height(header_row, 25.0);
-    exec.border(&header_range, "top", "thin");
-    exec.border(&header_range, "bottom", "medium");
+    exec.border_subtle(&header_range, "bottom", "#94A3B8");
     for (col, kind) in kinds.iter().enumerate() {
-        let letters = crate::ai_tools::column_letters(col as u32);
+        let letters = crate::ai_tools::column_letters(start_col + col as u32);
         exec.align(&format!("{letters}{header_row}"), kind.header_align());
         exec.align(&format!("{letters}{data_start}:{letters}{last_row}"), kind.data_align());
     }
 
     // Row hierarchy: section headings bold left, line items regular (indented inside a section),
-    // subtotals bold with top+bottom thin borders, the grand total with a double bottom border.
+    // subtotals & grand totals bold with clean thin subtle horizontal dividers (never harsh thick/double bars).
     for row in data_rows {
-        let full = format!("A{}:{last_col}{}", row.sheet_row, row.sheet_row);
-        let label = format!("A{}:A{}", row.sheet_row, row.sheet_row);
+        let full = format!("{first_col}{}:{last_col}{}", row.sheet_row, row.sheet_row);
+        let label = format!("{first_col}{}:{first_col}{}", row.sheet_row, row.sheet_row);
         match row.role {
             crate::ai_tools::ReportRowRole::Section => {
                 exec.indent(&label, 0);
@@ -7872,15 +8625,14 @@ fn apply_table_layout(
                 exec.indent(&label, 0);
                 exec.run("home.bold", json!({"range": full, "on": true}));
                 exec.row_height(row.sheet_row, 22.0);
-                exec.border(&full, "top", "thin");
-                exec.border(&full, "bottom", "thin");
+                exec.border_subtle(&full, "top", "#CBD5E1");
             }
             crate::ai_tools::ReportRowRole::GrandTotal => {
                 exec.indent(&label, 0);
                 exec.run("home.bold", json!({"range": full, "on": true}));
                 exec.row_height(row.sheet_row, 24.0);
-                exec.border(&full, "top", "thin");
-                exec.border(&full, "bottom", "double");
+                exec.border_subtle(&full, "top", "#94A3B8");
+                exec.border_subtle(&full, "bottom", "#94A3B8");
             }
         }
     }
@@ -7888,7 +8640,7 @@ fn apply_table_layout(
     // Number formats on the numeric columns (no `.00` for whole money/quantities, one decimal for
     // percentages), then widths from the FORMATTED display length with a safe +6 padding gap.
     for col in layout_number_columns(&kinds) {
-        let letters = crate::ai_tools::column_letters(col as u32);
+        let letters = crate::ai_tools::column_letters(start_col + col as u32);
         let values: Vec<Value> = data_rows.iter().filter_map(|row| row.values.get(col).cloned()).collect();
         let format = kinds[col].number_format(crate::ai_tools::report_money_has_cents(&values));
         exec.run("home.numberFormat", json!({"range": format!("{letters}{data_start}:{letters}{last_row}"), "format": format}));
@@ -7896,13 +8648,15 @@ fn apply_table_layout(
     for (col, kind) in kinds.iter().enumerate() {
         let values: Vec<Value> = data_rows.iter().filter_map(|row| row.values.get(col).cloned()).collect();
         let width = crate::ai_tools::report_column_width(headers.get(col).map(String::as_str).unwrap_or(""), &values, *kind);
-        let letters = crate::ai_tools::column_letters(col as u32);
+        let letters = crate::ai_tools::column_letters(start_col + col as u32);
         exec.run("home.columnWidth", json!({"cols": letters, "chars": width}));
     }
 
-    // Freeze exactly below the column header row, and fit print output to one page wide.
-    exec.run("view.freezePanes", json!({"cell": format!("A{}", header_row + 1)}));
-    exec.run("pageLayout.printArea", json!({"range": format!("A1:{last_col}{last_row}")}));
+    // Only freeze panes (sticky header) when explicitly requested by the user/tool.
+    if freeze_header {
+        exec.run("view.freezePanes", json!({"cell": format!("A{}", header_row + 1)}));
+    }
+    exec.run("pageLayout.printArea", json!({"range": format!("{first_col}1:{last_col}{last_row}")}));
     exec.run(
         "pageLayout.pageSetup",
         json!({
@@ -7920,29 +8674,36 @@ fn apply_table_layout(
 /// right), bold 15pt title and italic 11pt subtitle; exactly one 10pt blank spacer sits before the
 /// header row (created by the caller through row insertion).
 #[cfg(not(target_arch = "wasm32"))]
-fn apply_title_block(exec: &mut LayoutExec, title_row: Option<u32>, subtitle_row: Option<u32>, spacer_row: Option<u32>, last_col: &str) {
+fn apply_title_block(
+    exec: &mut LayoutExec,
+    title_row: Option<u32>,
+    subtitle_row: Option<u32>,
+    spacer_row: Option<u32>,
+    first_col: &str,
+    last_col: &str,
+) {
     if let Some(row) = title_row {
-        exec.merge_across(row, last_col);
-        exec.align(&format!("A{row}"), "Left");
-        exec.run("home.alignMiddle", json!({"range": format!("A{row}")}));
-        exec.run("home.bold", json!({"range": format!("A{row}"), "on": true}));
-        exec.run("home.italic", json!({"range": format!("A{row}"), "on": false}));
-        exec.run("home.fontSize", json!({"range": format!("A{row}"), "size": 15}));
-        exec.run("home.borders", json!({"range": format!("A{row}:{last_col}{row}"), "preset": "none"}));
+        exec.merge_across(row, first_col, last_col);
+        exec.align(&format!("{first_col}{row}"), "Left");
+        exec.run("home.alignMiddle", json!({"range": format!("{first_col}{row}")}));
+        exec.run("home.bold", json!({"range": format!("{first_col}{row}"), "on": true}));
+        exec.run("home.italic", json!({"range": format!("{first_col}{row}"), "on": false}));
+        exec.run("home.fontSize", json!({"range": format!("{first_col}{row}"), "size": 15}));
+        exec.run("home.borders", json!({"range": format!("{first_col}{row}:{last_col}{row}"), "preset": "none"}));
         exec.row_height(row, 27.0);
     }
     if let Some(row) = subtitle_row {
-        exec.merge_across(row, last_col);
-        exec.align(&format!("A{row}"), "Left");
-        exec.run("home.alignMiddle", json!({"range": format!("A{row}")}));
-        exec.run("home.bold", json!({"range": format!("A{row}"), "on": false}));
-        exec.run("home.italic", json!({"range": format!("A{row}"), "on": true}));
-        exec.run("home.fontSize", json!({"range": format!("A{row}"), "size": 11}));
-        exec.run("home.borders", json!({"range": format!("A{row}:{last_col}{row}"), "preset": "none"}));
+        exec.merge_across(row, first_col, last_col);
+        exec.align(&format!("{first_col}{row}"), "Left");
+        exec.run("home.alignMiddle", json!({"range": format!("{first_col}{row}")}));
+        exec.run("home.bold", json!({"range": format!("{first_col}{row}"), "on": false}));
+        exec.run("home.italic", json!({"range": format!("{first_col}{row}"), "on": true}));
+        exec.run("home.fontSize", json!({"range": format!("{first_col}{row}"), "size": 11}));
+        exec.run("home.borders", json!({"range": format!("{first_col}{row}:{last_col}{row}"), "preset": "none"}));
         exec.row_height(row, 19.0);
     }
     if let Some(row) = spacer_row {
-        exec.run("home.borders", json!({"range": format!("A{row}:{last_col}{row}"), "preset": "none"}));
+        exec.run("home.borders", json!({"range": format!("{first_col}{row}:{last_col}{row}"), "preset": "none"}));
         exec.row_height(row, 10.0);
     }
 }
@@ -7968,7 +8729,7 @@ fn create_report_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::C
     let ncols = headers.len().max(rows_in.iter().map(Vec::len).max().unwrap_or(0)).max(2);
     let title = a.get("title").and_then(Value::as_str).unwrap_or("");
     let subtitle = a.get("subtitle").and_then(Value::as_str).unwrap_or("");
-    let freeze = a.get("freeze_header").and_then(Value::as_bool).unwrap_or(true);
+    let freeze = a.get("freeze_header").and_then(Value::as_bool).unwrap_or(false);
     let print = a.get("print_setup").and_then(Value::as_bool).unwrap_or(true);
     let last_col = crate::ai_tools::column_letters(ncols as u32 - 1);
 
@@ -8013,7 +8774,7 @@ fn create_report_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::C
             exec.run("range.setValues", json!({"range": "A2", "values": [[subtitle]]}));
         }
     }
-    apply_title_block(&mut exec, title_row, subtitle_row, spacer_row, &last_col);
+    apply_title_block(&mut exec, title_row, subtitle_row, spacer_row, "A", &last_col);
 
     // 4) Final positions (row mapping) and the computed values read back after all insertions.
     let mut final_rows = Vec::with_capacity(padded_rows.len());
@@ -8043,10 +8804,7 @@ fn create_report_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::C
         })
         .collect();
 
-    let kinds = apply_table_layout(&mut exec, &headers, &data_rows, header_row, ncols);
-    if !freeze {
-        exec.run("view.freezePanes", json!({}));
-    }
+    let kinds = apply_table_layout(&mut exec, &headers, &data_rows, 0, header_row, ncols, freeze);
     if !print {
         exec.run("pageLayout.printArea", json!({"clear": true}));
     }
@@ -8090,12 +8848,48 @@ fn create_report_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::C
     }))
 }
 
-/// Repair an existing range with the same neutral layout pass, without changing any value/formula:
-/// title merge/alignment, readable widths, row heights, indent hierarchy, number formats, functional
-/// borders, frozen header and print fit. Missing blanks (below a subtitle, between sections) are
-/// inserted with `home.insertRows`, which shifts formulas correctly.
+/// Repair an existing range (or each detected 2D table on the sheet when `range` is omitted)
+/// with the clean layout pass without changing values/formulas: clean thin subtle borders,
+/// readable widths, row heights, alignment, number formats, and optional freeze panes (OFF by default).
 #[cfg(not(target_arch = "wasm32"))]
 fn layout_sheet_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context, a: &Map<String, Value>) -> Result<Value, String> {
+    let freeze = a.get("freeze_header").and_then(Value::as_bool).unwrap_or(false);
+
+    // When `range` is omitted and the active sheet has multiple side-by-side / separate tables,
+    // format each detected table in its own exact column range so blank separator columns stay spotless.
+    let explicit_range = a.get("range").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    if explicit_range.is_none()
+        && let Ok(wb_tables) = call_control(control_tx, ctx, "ai.workbook_tables", json!({}))
+        && let Some(active_tbls) = wb_tables
+            .get("sheets")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().find(|s| s.get("active").and_then(Value::as_bool) == Some(true)))
+            .and_then(|s| s.get("tables"))
+            .and_then(Value::as_array)
+        && active_tbls.len() >= 2
+    {
+        let mut results = Vec::new();
+        for t in active_tbls {
+            if let Some(r_str) = t.get("range").and_then(Value::as_str) {
+                let mut sub = a.clone();
+                sub.insert("range".into(), json!(r_str));
+                sub.insert("freeze_header".into(), json!(freeze));
+                results.push(layout_single_range(control_tx, ctx, &sub, freeze)?);
+            }
+        }
+        return Ok(json!({"ok": true, "tablesFormatted": results.len(), "results": results}));
+    }
+
+    layout_single_range(control_tx, ctx, a, freeze)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn layout_single_range(
+    control_tx: &Option<Sender<ControlRequest>>,
+    ctx: &egui::Context,
+    a: &Map<String, Value>,
+    freeze: bool,
+) -> Result<Value, String> {
     let mut exec = LayoutExec::new(control_tx, ctx);
     let read_params = match a.get("range") {
         Some(range) => json!({"range": range}),
@@ -8105,6 +8899,7 @@ fn layout_sheet_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Co
     let range_text = first.get("range").and_then(Value::as_str).unwrap_or("A1").to_string();
     let parsed = RangeRef::parse(split_sheet(&range_text).1).ok_or_else(|| format!("cannot parse range `{range_text}`"))?;
     let start_col = parsed.start.col;
+    let first_col = crate::ai_tools::column_letters(start_col);
     let start_row = parsed.start.row + 1;
     let mut end_row = parsed.end.row + 1;
     let mut values: Vec<Vec<Value>> = first
@@ -8116,6 +8911,7 @@ fn layout_sheet_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Co
         return Err(format!("the range `{range_text}` is empty; write data first or pass an existing table range"));
     }
     let ncols = values.iter().map(Vec::len).max().unwrap_or(1).max((parsed.end.col - parsed.start.col + 1) as usize).max(1);
+    let last_col = crate::ai_tools::column_letters(start_col + ncols as u32 - 1);
 
     let non_empty =
         |row: &[Value]| row.iter().filter(|cell| !cell.is_null() && cell.as_str().map(|text| !text.trim().is_empty()).unwrap_or(true)).count();
@@ -8123,15 +8919,15 @@ fn layout_sheet_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Co
         values.iter().enumerate().find(|(_, row)| non_empty(row) >= 2).map(|(index, _)| start_row + index as u32).unwrap_or(start_row)
     });
 
-    // One blank 10pt spacer below the subtitle, when the table header directly follows it.
-    if header_row > start_row {
+    // One blank 10pt spacer below the subtitle, when the table header directly follows it (only on column-A single-table layouts).
+    if start_col == 0 && header_row > start_row {
         let above_index = (header_row - start_row) as usize - 1;
         let above_empty = values.get(above_index).map(|row| non_empty(row) == 0).unwrap_or(true);
         if !above_empty && values.get((header_row - start_row) as usize).map(|row| non_empty(row)).unwrap_or(0) > 0 {
             exec.insert_rows(header_row, 1);
             header_row += 1;
             end_row += 1;
-            let reread = exec.read(&format!("A{start_row}:{}{end_row}", crate::ai_tools::column_letters(start_col + ncols as u32 - 1)));
+            let reread = exec.read(&format!("{first_col}{start_row}:{last_col}{end_row}"));
             if !reread.is_empty() {
                 values = reread;
             }
@@ -8151,13 +8947,15 @@ fn layout_sheet_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Co
     let roles = crate::ai_tools::report_row_roles(&row_labels, &sections);
     let spacers = crate::ai_tools::report_spacer_after(&roles, &sections);
 
-    // Insert the section spacer rows from the bottom up so earlier positions stay valid.
+    // Insert the section spacer rows from the bottom up so earlier positions stay valid (only when table starts at col A).
     let mut inserted_after: Vec<u32> = vec![0; read_rows.len()];
-    for index in (0..spacers.len()).rev() {
-        if spacers[index] {
-            exec.insert_rows(read_rows[index].0 + 1, 1);
-            inserted_after[index] = 1;
-            end_row += 1;
+    if start_col == 0 {
+        for index in (0..spacers.len()).rev() {
+            if spacers[index] {
+                exec.insert_rows(read_rows[index].0 + 1, 1);
+                inserted_after[index] = 1;
+                end_row += 1;
+            }
         }
     }
     let mut shift = 0u32;
@@ -8178,7 +8976,7 @@ fn layout_sheet_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Co
         });
     }
 
-    // Title/subtitle above the table: merge across the table, left aligned, no border, bold/italic.
+    // Title/subtitle above the table: merge across the table's own columns, left aligned, no border, bold/italic.
     let title_rows: Vec<u32> = (start_row..header_row)
         .filter(|row| {
             let index = (row - start_row) as usize;
@@ -8186,9 +8984,8 @@ fn layout_sheet_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Co
         })
         .collect();
     if let Some(title_row) = title_rows.first() {
-        let last_col = crate::ai_tools::column_letters(start_col + ncols as u32 - 1);
         let subtitle_row = title_rows.get(1).copied();
-        apply_title_block(&mut exec, Some(*title_row), subtitle_row, None, &last_col);
+        apply_title_block(&mut exec, Some(*title_row), subtitle_row, None, &first_col, &last_col);
         if let Some(spacer) =
             (title_row + 1..header_row).find(|row| values.get((row - start_row) as usize).is_some_and(|cells| non_empty(cells) == 0))
         {
@@ -8199,12 +8996,12 @@ fn layout_sheet_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Co
     let headers: Vec<String> = (0..ncols)
         .map(|col| values.get((header_row - start_row) as usize).and_then(|row| row.get(col)).and_then(Value::as_str).unwrap_or("").to_string())
         .collect();
-    let kinds = apply_table_layout(&mut exec, &headers, &data_rows, header_row, ncols);
+    let kinds = apply_table_layout(&mut exec, &headers, &data_rows, start_col, header_row, ncols, freeze);
     exec.flush("Layout Sheet");
 
     Ok(json!({
         "ok": exec.errors.is_empty(),
-        "range": format!("A{start_row}:{}{end_row}", crate::ai_tools::column_letters(start_col + ncols as u32 - 1)),
+        "range": format!("{first_col}{start_row}:{last_col}{end_row}"),
         "headerRow": header_row,
         "dataStartRow": header_row + 1,
         "lastRow": data_rows.iter().map(|row| row.sheet_row).max().unwrap_or(header_row),
@@ -8462,6 +9259,7 @@ fn run_api_agent_loop(
                     if !turn_ctx.full_tool_access {
                         ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
                     }
+                    finalize_turn_table_metadata(&control_tx, ctx, &turn_ctx);
                     if !turn_ctx.tool_errors.is_empty() && turn_ctx.tool_success_count == 0 {
                         let summary = turn_ctx.tool_errors.join("; ");
                         log_turn_errors(&turn_ctx.tool_errors, if clean_text.is_empty() { &summary } else { &clean_text });
@@ -8485,6 +9283,7 @@ fn run_api_agent_loop(
                 if !turn_ctx.full_tool_access {
                     ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
                 }
+                finalize_turn_table_metadata(&control_tx, ctx, &turn_ctx);
                 if !turn_ctx.tool_errors.is_empty() {
                     let reply_text = if clean_text.is_empty() { format_english_error(&turn_ctx.tool_errors.join("; ")) } else { clean_text };
                     log_turn_errors(&turn_ctx.tool_errors, &reply_text);
@@ -8603,6 +9402,7 @@ fn run_api_agent_loop(
                 if !turn_ctx.full_tool_access {
                     ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
                 }
+                finalize_turn_table_metadata(&control_tx, ctx, &turn_ctx);
                 if !turn_ctx.tool_errors.is_empty() {
                     let reply_text = if clean.is_empty() { format_english_error(&turn_ctx.tool_errors.join("; ")) } else { clean };
                     log_turn_errors(&turn_ctx.tool_errors, &reply_text);
@@ -8674,6 +9474,7 @@ fn run_api_agent_loop(
 
     // The step budget ran out while the model kept calling tools: close the turn with a message
     // instead of leaving the chat without an answer (the executed commands stay applied).
+    finalize_turn_table_metadata(&control_tx, ctx, &turn_ctx);
     if !turn_ctx.tool_errors.is_empty() {
         log_turn_errors(&turn_ctx.tool_errors, &format!("Task stopped after reaching the {max_steps} step limit with unresolved tool errors."));
     }
@@ -9154,13 +9955,13 @@ CRITICAL RULES:\n\
     prompt.push_str(&format!("Tools: {}\n", tools.join(", ")));
     prompt.push_str(
         "Core schemas (all range-optional except write_range):\n\
-- create_report: {title, subtitle?, headers:[...], rows:[[...]], freeze_header:true, chart?:{type,title}} (use \"=B{row}*C{row}\" row formulas + final TOTAL row)\n\
-- layout_sheet: {} (fixes ### widths, heights, formats, borders)\n\
+- create_report: {title, subtitle?, headers:[...], rows:[[...]], chart?:{type,title}} (use \"=B{row}*C{row}\" row formulas + final TOTAL row; never set freeze_header unless asked)\n\
+- layout_sheet: {} (fixes ### widths, heights, formats, clean thin borders; never freezes header unless asked)\n\
 - sort_range: {column:\"<header or letter>\", order:\"asc\"|\"desc\"}\n\
 - filter_range: {column:\"<header or letter>\", values:[...], clear?:true}\n\
 - insert_chart: {type:\"column\"|\"bar\"|\"line\"|\"pie\"|\"doughnut\"|\"area\"|\"scatter\", title:\"...\"}\n\
 - format_range: {range?:\"<header|totals|A1:Z9>\", bold?, fillColor?, fontColor?, numberFormat?, horizontalAlign?, borders?}\n\
-- copy_table: {source_sheet, tables:[2] or table:\"Table 2\", target_cell?:\"A1\"} (copies specific table(s) from another sheet)\n\
+- copy_table: {source_sheet, tables:[2] or table:\"<index/title/metadata>\", target_cell?:\"A1\"} (use HIDDEN TABLE METADATA to resolve references like 'tabel gabungan', 'tabel biru', 'tabel buah')\n\
 - clear_range: {table?:2, range?, all?:true} | execute_command: {command:\"<id>\", params:{...}} | execute_commands: {commands:[...]}\n\n",
     );
 
@@ -9333,6 +10134,7 @@ fn run_cli_agent_turn(
                             if !turn_ctx.full_tool_access {
                                 ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
                             }
+                            finalize_turn_table_metadata(&control_tx, ctx, &turn_ctx);
                             if !turn_ctx.tool_errors.is_empty() {
                                 if turn_ctx.tool_success_count == 0 && attempt == 1 {
                                     let errors = turn_ctx.tool_errors.join("\n");
@@ -9411,6 +10213,7 @@ fn run_cli_agent_turn(
                 if !turn_ctx.full_tool_access {
                     ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
                 }
+                finalize_turn_table_metadata(&control_tx, ctx, &turn_ctx);
                 if !turn_ctx.tool_errors.is_empty() {
                     if turn_ctx.tool_success_count == 0 && attempt == 1 {
                         let errors = turn_ctx.tool_errors.join("\n");
@@ -10830,5 +11633,285 @@ mod tests {
         let remaining = detect_sheet_table_indicators(sh1);
         assert_eq!(remaining.len(), 1, "only Table 1 should remain after clearing Table 2");
         assert_eq!(remaining[0].range.a1(), "A4:C7");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_tool_against_app<F>(app: &mut SheetApp, tool_fn: F) -> Result<Value, String>
+    where
+        F: FnOnce(Option<Sender<ControlRequest>>, egui::Context) -> Result<Value, String> + Send + 'static,
+    {
+        let tx = app.ai_agent.control_tx.clone();
+        let ctx = egui::Context::default();
+        let ctx_bg = ctx.clone();
+        let handle = std::thread::spawn(move || tool_fn(tx, ctx_bg));
+        for _ in 0..5000 {
+            if handle.is_finished() {
+                break;
+            }
+            poll_app(app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        poll_app(app, &ctx);
+        handle.join().unwrap_or_else(|_| Err("tool thread panicked".into()))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn create_report_and_layout_use_clean_thin_borders_and_no_default_sticky_header() {
+        use gridcraft_engine::model::{BorderStyle, Color};
+
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+
+        // 1. `create_report` with defaults: no sticky header (freeze panes OFF) and clean thin subtle slate borders.
+        let report_args = json!({
+            "title": "Sales Report",
+            "headers": ["Item", "Qty", "Price", "Total"],
+            "rows": [
+                ["Laptop", 2, 1500, "=B4*C4"],
+                ["Mouse", 5, 45, "=B5*C5"],
+                ["TOTAL", "=SUM(B4:B5)", "", "=SUM(D4:D5)"]
+            ]
+        });
+        let report_map = report_args.as_object().unwrap().clone();
+        let res = run_tool_against_app(&mut app, move |tx, ctx| create_report_tool(&tx, &ctx, &report_map));
+        assert!(res.is_ok(), "create_report failed: {res:?}");
+
+        let slate = Color::rgb(0x94, 0xA3, 0xB8);
+        {
+            let doc = app.session.doc().unwrap();
+            let sh = doc.wb.sheet(0).unwrap();
+            assert!(sh.freeze.is_none(), "create_report must NOT freeze panes (sticky header) by default");
+            // Row 3 (index 2) is header, Row 6 (index 5) is TOTAL.
+            let hdr_st = doc.wb.styles.get(sh.style_id(CellRef::new(2, 0)));
+            assert_eq!(hdr_st.borders.top.style, BorderStyle::None, "header must not have heavy top bar");
+            assert_eq!(hdr_st.borders.bottom.style, BorderStyle::Thin, "header must use crisp thin bottom border");
+            assert_eq!(hdr_st.borders.bottom.color, slate, "header border must use subtle slate color");
+
+            let tot_st = doc.wb.styles.get(sh.style_id(CellRef::new(5, 0)));
+            assert_eq!(tot_st.borders.top.style, BorderStyle::Thin);
+            assert_eq!(tot_st.borders.bottom.style, BorderStyle::Thin, "TOTAL row must use clean thin border, not harsh double line");
+            assert_eq!(tot_st.borders.bottom.color, slate);
+        }
+
+        // 2. Side-by-side tables on a fresh sheet laid out with `layout_sheet {}`:
+        //    no default sticky header AND empty separator Column D stays completely borderless!
+        assert!(app.run("home.insertSheet", json!({"name": "Multi"})).is_ok());
+        assert!(app.run("sheet.activate", json!({"sheet": "Multi"})).is_ok());
+        assert!(
+            app.run(
+                "range.setValues",
+                json!({
+                    "range": "A3:C6",
+                    "values": [
+                        ["Buah", "Berat", "Nilai"],
+                        ["Apel", 10, 350000],
+                        ["Jeruk", 12, 336000],
+                        ["TOTAL", "=SUM(B4:B5)", "=SUM(C4:C5)"]
+                    ]
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            app.run(
+                "range.setValues",
+                json!({
+                    "range": "E3:G6",
+                    "values": [
+                        ["Item", "Stok", "Nilai"],
+                        ["Laptop", 5, 75000000],
+                        ["Mouse", 20, 9000000],
+                        ["TOTAL", "=SUM(F4:F5)", "=SUM(G4:G5)"]
+                    ]
+                })
+            )
+            .is_ok()
+        );
+
+        let layout_res = run_tool_against_app(&mut app, move |tx, ctx| layout_sheet_tool(&tx, &ctx, &Map::new()));
+        assert!(layout_res.is_ok(), "layout_sheet failed: {layout_res:?}");
+
+        let doc = app.session.doc().unwrap();
+        let sh = doc.wb.sheet(1).unwrap();
+        assert!(sh.freeze.is_none(), "layout_sheet must NOT freeze panes (sticky header) by default");
+        for r in 2..=5 {
+            let sep = doc.wb.styles.get(sh.style_id(CellRef::new(r, 3)));
+            assert_eq!(sep.borders.top.style, BorderStyle::None, "separator col D row {} must stay borderless", r + 1);
+            assert_eq!(sep.borders.bottom.style, BorderStyle::None, "separator col D row {} must stay borderless", r + 1);
+        }
+        assert_eq!(doc.wb.styles.get(sh.style_id(CellRef::new(2, 0))).borders.bottom.style, BorderStyle::Thin);
+        assert_eq!(doc.wb.styles.get(sh.style_id(CellRef::new(2, 4))).borders.bottom.style, BorderStyle::Thin);
+        assert_eq!(doc.wb.styles.get(sh.style_id(CellRef::new(5, 4))).borders.bottom.style, BorderStyle::Thin);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hidden_table_metadata_tracks_merged_table_and_resolves_natural_copy_request() {
+        use gridcraft_engine::model::{BorderLine, BorderStyle, Color, Fill, Style};
+
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+        assert!(app.run("home.insertSheet", json!({"name": "Sheet2"})).is_ok());
+        assert!(app.run("sheet.activate", json!({"sheet": "Sheet1"})).is_ok());
+
+        // Table 1 (left, green header, title "Buah-buahan" on Row 1 above blank spacer Row 2).
+        assert!(app.run("cell.set", json!({"cell": "A1", "input": "Buah-buahan"})).is_ok());
+        assert!(
+            app.run(
+                "range.setValues",
+                json!({
+                    "range": "A3:E6",
+                    "values": [
+                        ["Nama Buah", "Asal", "Harga", "Berat", "Total Nilai"],
+                        ["Apel Fuji", "Malang", 35000, 40, "=C4*D4"],
+                        ["Jeruk Medan", "Medan", 28000, 55, "=C5*D5"],
+                        ["TOTAL", "", "", "=SUM(D4:D5)", "=SUM(E4:E5)"]
+                    ]
+                })
+            )
+            .is_ok()
+        );
+        // Table 2 (middle, blue header, Electronics) + Table 3 (right, Stationery) before merging.
+        assert!(
+            app.run(
+                "range.setValues",
+                json!({
+                    "range": "G3:K6",
+                    "values": [
+                        ["Nama Item", "Kategori", "Harga", "Stok", "Total Nilai"],
+                        ["Laptop Pro 14", "Komputer", 15000000, 12, "=I4*J4"],
+                        ["Smartphone X", "Ponsel", 8500000, 25, "=I5*J5"],
+                        ["TOTAL", "", "", "=SUM(J4:J5)", "=SUM(K4:K5)"]
+                    ]
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            app.run(
+                "range.setValues",
+                json!({
+                    "range": "M3:Q6",
+                    "values": [
+                        ["Nama Item", "Satuan", "Harga", "Stok", "Total Nilai"],
+                        ["Kertas A4 80gr", "Rim", 55000, 40, "=O4*P4"],
+                        ["Pulpen Gel", "Lusin", 36000, 30, "=O5*P5"],
+                        ["TOTAL", "", "", "=SUM(P4:P5)", "=SUM(Q4:Q5)"]
+                    ]
+                })
+            )
+            .is_ok()
+        );
+
+        // Apply green header (#1D6F42) to Table 1, blue header (#4A4AE8) + old bold/double TOTAL on Table 2 Row 6.
+        {
+            let doc = app.session.doc_mut().unwrap();
+            let wb = Arc::make_mut(&mut doc.wb);
+            let mut green_hdr = Style::default();
+            green_hdr.font.bold = true;
+            green_hdr.fill = Fill::solid(Color::from_hex("#1D6F42").unwrap());
+            let green_id = wb.styles.intern(green_hdr);
+
+            let mut blue_hdr = Style::default();
+            blue_hdr.font.bold = true;
+            blue_hdr.fill = Fill::solid(Color::from_hex("#4A4AE8").unwrap());
+            let blue_id = wb.styles.intern(blue_hdr);
+
+            let mut old_tot = Style::default();
+            old_tot.font.bold = true;
+            old_tot.borders.top = BorderLine::thin();
+            old_tot.borders.bottom = BorderLine { style: BorderStyle::Double, color: Color::Auto };
+            let old_tot_id = wb.styles.intern(old_tot);
+
+            let sh = wb.sheet_mut(0).unwrap();
+            for c in 0..5 {
+                let mut cell = sh.cell(CellRef::new(2, c)).cloned().unwrap_or_default();
+                cell.style = green_id;
+                sh.set_cell(CellRef::new(2, c), cell);
+            }
+            for c in 6..11 {
+                let mut hdr = sh.cell(CellRef::new(2, c)).cloned().unwrap_or_default();
+                hdr.style = blue_id;
+                sh.set_cell(CellRef::new(2, c), hdr);
+
+                let mut tot = sh.cell(CellRef::new(5, c)).cloned().unwrap_or_default();
+                tot.style = old_tot_id;
+                sh.set_cell(CellRef::new(5, c), tot);
+            }
+        }
+
+        // Snapshot pre-turn tables (3 tables on Sheet1), then merge Table 3 into Table 2 and remove Table 3!
+        let _ = handle_ai_custom_control(&mut app, "ai.capture_blueprint", &json!({}));
+        assert!(
+            app.run(
+                "range.setValues",
+                json!({
+                    "range": "G6:K8",
+                    "values": [
+                        ["Kertas A4 80gr", "Rim", 55000, 40, "=I6*J6"],
+                        ["Pulpen Gel", "Lusin", 36000, 30, "=I7*J7"],
+                        ["TOTAL", "", "", "=SUM(J4:J7)", "=SUM(K4:K7)"]
+                    ]
+                })
+            )
+            .is_ok()
+        );
+        let _ = handle_ai_custom_control(&mut app, "ai.deep_clear", &json!({"range": "M3:Q6"}));
+        // Reconcile with NO explicit range (simulating paste/multi-table reconciliation) — must clean Table 2 Row 6!
+        let _ = handle_ai_custom_control(&mut app, "ai.reconcile_table_styles", &json!({}));
+        let _ = handle_ai_custom_control(&mut app, "ai.record_turn_table_metadata", &json!({"prompt": "Gabungkan tabel elektronik dan alat tulis"}));
+
+        // Verify Table 2 Row 6 ("Kertas A4 80gr") no longer has stale bold or double border!
+        {
+            let doc = app.session.doc().unwrap();
+            let sh = doc.wb.sheet(0).unwrap();
+            let row6_st = doc.wb.styles.get(sh.style_id(CellRef::new(5, 6)));
+            assert!(!row6_st.font.bold, "merged row 'Kertas A4 80gr' in Table 2 must not keep stale bold");
+            assert_eq!(row6_st.borders.bottom.style, BorderStyle::None, "merged row in Table 2 must not keep stale double border");
+        }
+
+        // Verify hidden semantic metadata exposed to the LLM via `ai.workbook_tables`.
+        let inv = handle_ai_custom_control(&mut app, "ai.workbook_tables", &json!({})).unwrap();
+        let digest = format_workbook_tables_digest(inv.get("result").unwrap());
+        assert!(digest.contains("Buah-buahan"), "Table 1 title across blank spacer must be detected: {digest}");
+        assert!(digest.contains("pos=left"), "Table 1 spatial position must be present: {digest}");
+        assert!(digest.contains("headerColor=green (#1D6F42)"), "Table 1 green header color must be present: {digest}");
+        assert!(digest.contains("pos=right"), "Table 2 spatial position must be present: {digest}");
+        assert!(digest.contains("headerColor=blue (#4A4AE8)"), "Table 2 blue header color must be present: {digest}");
+        assert!(digest.contains("merged/combined"), "Table 2 hidden provenance must mark merged/combined: {digest}");
+        assert!(digest.contains("Laptop Pro 14") && digest.contains("Pulpen Gel"), "Table 2 sample items must span merged content: {digest}");
+
+        // Switch to empty `Sheet2` and copy using natural Indonesian description WITHOUT mentioning "Table 2" or "G3:K8"!
+        assert!(app.run("sheet.activate", json!({"sheet": "Sheet2"})).is_ok());
+        let copy_merged = handle_ai_custom_control(
+            &mut app,
+            "ai.copy_table",
+            &json!({"source_sheet": "Sheet1", "table": "table gabungan dari table yang sebelumnya"}),
+        )
+        .unwrap();
+        assert_eq!(copy_merged.get("ok").and_then(Value::as_bool), Some(true), "natural merged-table copy must succeed: {copy_merged}");
+
+        {
+            let doc = app.session.doc().unwrap();
+            let sh2 = doc.wb.sheet(1).unwrap();
+            assert_eq!(sh2.cell(CellRef::new(0, 0)).unwrap().value.display(), "Nama Item");
+            assert_eq!(sh2.cell(CellRef::new(1, 0)).unwrap().value.display(), "Laptop Pro 14");
+            assert_eq!(sh2.cell(CellRef::new(3, 0)).unwrap().value.display(), "Kertas A4 80gr");
+            assert_eq!(sh2.cell(CellRef::new(4, 0)).unwrap().value.display(), "Pulpen Gel");
+            // Total Stok shifted cleanly to `=SUM(D2:D5)` = 12 + 25 + 40 + 30 = 107.
+            assert_eq!(sh2.cell(CellRef::new(5, 3)).unwrap().value, gridcraft_engine::core::Value::Number(107.0));
+            assert_eq!(detect_sheet_table_indicators(sh2).len(), 1, "only the merged table should be copied to Sheet2");
+        }
+
+        // Also verify natural color + position + topic metadata selector resolves Table 1 ("Buah-buahan").
+        let resolved_fruit = {
+            let doc = app.session.doc().unwrap();
+            let sh1 = doc.wb.sheet(0).unwrap();
+            resolve_table_selector(&doc.wb, sh1, &app.ai_agent.table_provenance, &json!("tabel buah warna hijau sebelah kiri"))
+        };
+        assert_eq!(resolved_fruit.map(|t| t.range.a1()), Some("A3:E6".into()));
     }
 }

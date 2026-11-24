@@ -655,8 +655,10 @@ spacer rows. (5) NO full grid box borders and no vertical borders: header row to
 medium; section rows no border; line items no border; subtotal top+bottom thin; grand total top thin
 + bottom double. (6) whole money/quantity values show no .00 (format #,##0_);(#,##0);\"-\"), percent
 uses one decimal (+0.0%;-0.0%;0.0%) and is right aligned; row heights: title 27, subtitle 19, spacer
-10, header 25, section 22, line item 19, subtotal 22, grand total 24pt; freeze below the header row;
-print fit to 1 page wide. Keep colours neutral: no fills, font colours or table styles.
+10, header 25, section 22, line item 19, subtotal 22, grand total 24pt; do NOT freeze panes (sticky
+header) unless the user asks for it; use crisp thin subtle borders (avoid heavy thick or double black
+lines unless classic accounting double underline is requested); print fit to 1 page wide. Keep colours
+neutral: no fills, font colours or table styles.
 create_report {title?,subtitle?,headers:[...],rows:[[label,value,...]],chart?} builds
 all of it in one call; layout_sheet {range?,header_row?}
 repairs an existing range without changing values. Executors: write_range, read_range, execute_command
@@ -922,14 +924,14 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "copy_table",
-                "description": "Copy one or more identified tables (Table 1, Table 2, …) from a source sheet to the current active sheet (or `target_sheet`), preserving styles, widths, heights and shifted formulas.",
+                "description": "Copy one or more tables from a source sheet to the current active sheet (or `target_sheet`), preserving styles, widths, heights and shifted formulas. Matches tables by hidden metadata (origin/history such as 'gabungan'/'merged', header color, spatial position, title, headers, or sample items) as well as index.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "source_sheet": {"type": "string", "description": "Current name of the sheet to copy from (check WORKBOOK SHEETS & TABLE INDICATORS)"},
-                        "tables": {"type": "array", "description": "List of table indices or names to copy, e.g. [2] or [1, 3] or [\"Table 2\"]"},
-                        "table": {"description": "Single table index or name to copy, e.g. 2 or \"Table 2\""},
-                        "source_range": {"type": "string", "description": "Optional explicit A1 range such as Sheet1!F4:H10"},
+                        "source_sheet": {"type": "string", "description": "Current name of the sheet to copy from (check WORKBOOK SHEETS & HIDDEN TABLE METADATA)"},
+                        "tables": {"type": "array", "description": "List of table selectors to copy, e.g. [2], [\"gabungan\"], [\"biru kanan\"]"},
+                        "table": {"description": "Single table selector: numeric index, title, color, position, item keyword, or origin ('gabungan'/'merged')"},
+                        "source_range": {"type": "string", "description": "Optional explicit A1 range such as Sheet1!G3:K19"},
                         "target_sheet": {"type": "string", "description": "Optional destination sheet name (defaults to current active sheet)"},
                         "target_cell": {"type": "string", "description": "Optional destination top-left cell (default A1 on empty sheet)"},
                         "layout": {"type": "string", "enum": ["stack", "side_by_side"], "description": "Layout when copying multiple tables"}
@@ -1087,7 +1089,7 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "create_report",
-                "description": "Build and lay out a clean neutral table/report from scratch in one FINAL LAYOUT PASS: merged left title/subtitle (no border) with one blank 10pt spacer before the header, formatted-width columns (no ###, no clipped labels), bold header with top thin + bottom medium rules, section headings, indented line items, subtotal rules, a grand total with a double bottom rule, number formats without forced colours, frozen header and print fit-to-one-page. Use this for any 'make a report/statement/list' request instead of writing cells one by one. Rows are arrays whose first cell is the label; label-only rows are section headings and rows labelled TOTAL/Subtotal/Gross/Net/Operating income/Income before tax/Income tax/Profit/Loss are totals (the bottom-most is the grand total).",
+                "description": "Build and lay out a clean neutral table/report from scratch in one FINAL LAYOUT PASS: merged left title/subtitle (no border) with one blank 10pt spacer before the header, formatted-width columns (no ###, no clipped labels), bold header with a clean thin subtle rule, section headings, indented line items, subtle subtotal/grand total rules (no heavy black bars), number formats without forced colours, and print fit-to-one-page (sticky header/freeze_header is OFF by default unless asked). Use this for any 'make a report/statement/list' request instead of writing cells one by one. Rows are arrays whose first cell is the label; label-only rows are section headings and rows labelled TOTAL/Subtotal/Gross/Net/Operating income/Income before tax/Income tax/Profit/Loss are totals (the bottom-most is the grand total).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1100,7 +1102,7 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
                             "items": {"type": "array", "items": {"type": ["string", "number", "null"]}}
                         },
                         "chart": {"type": "object", "description": "Optional {\"type\":\"column|bar|line|pie\",\"title\":\"...\",\"at\":\"E2\"}"},
-                        "freeze_header": {"type": "boolean", "description": "Freeze the title/header rows (default true)"},
+                        "freeze_header": {"type": "boolean", "description": "Freeze the header row (sticky header; default false — only enable if the user explicitly asks to freeze panes)"},
                         "print_setup": {"type": "boolean", "description": "Set print area, orientation and fit-to-page (default true)"}
                     },
                     "required": ["headers", "rows"]
@@ -1111,12 +1113,13 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "layout_sheet",
-                "description": "Apply the same neutral FINAL LAYOUT PASS to an existing range/report WITHOUT changing any value or formula: format-driven widths (no ###), title/subtitle merge and alignment, one blank 10pt spacer below the subtitle and between sections (inserted with row shifts, so formulas stay correct), row heights, header/data alignment straight down each column, indent hierarchy, number formats, functional horizontal borders (header rule, subtotal rules, grand total double rule; no grid box), frozen header and print fit-to-one-page. Call this when a sheet looks cramped, text is clipped or numbers show ###.",
+                "description": "Apply the neutral FINAL LAYOUT PASS to an existing range or each detected 2D table WITHOUT changing any value or formula: format-driven widths (no ###), title/subtitle merge and alignment, clean blank 10pt spacer, row heights, header/data alignment straight down each column, indent hierarchy, number formats, crisp thin subtle horizontal dividers (never heavy thick/double black bars, and keeping empty separator columns between side-by-side tables untouched), and print fit-to-one-page. Sticky header (`freeze_header`) is OFF by default unless explicitly requested.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "range": {"type": "string", "description": "A1 range to lay out; defaults to the used range"},
-                        "header_row": {"type": "integer", "description": "1-based header row (auto-detected when omitted)"}
+                        "range": {"type": "string", "description": "A1 range to lay out; defaults to each detected table on the active sheet"},
+                        "header_row": {"type": "integer", "description": "1-based header row (auto-detected when omitted)"},
+                        "freeze_header": {"type": "boolean", "description": "Freeze the header row (sticky header; default false — only set true if asked)"}
                     }
                 }
             }
@@ -1440,7 +1443,7 @@ pub(crate) fn openai_tools_slm() -> Value {
             "type": "function",
             "function": {
                 "name": "copy_table",
-                "description": "Copy specific table(s) (`Table 1`, `Table 2`, …) from `source_sheet` to the active sheet with styles and shifted formulas.",
+                "description": "Copy specific table(s) from `source_sheet` to the active sheet with styles and shifted formulas. Selector matches index, title, color, position, items, or origin ('gabungan'/'merged').",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1664,7 +1667,7 @@ pub(crate) fn analyze_user_intent(prompt: &str, sheet_is_empty: bool, has_tables
     if sheet_is_empty && (build_words || has_any(&["tabel", "table", "penjualan", "sales", "keuangan", "inventory", "stok", "pengeluaran"])) {
         return (
             UserIntent::BuildReportOrData,
-            "INTENT: Empty sheet — build complete report/table in ONE call via `create_report` {title, headers, rows, freeze_header:true}. Include 8-12 realistic rows, `=` formulas (e.g. \"=B{row}*C{row}\"), and a final TOTAL row with \"=SUM(...)\". Add `chart` only if requested.",
+            "INTENT: Empty sheet — build complete report/table in ONE call via `create_report` {title, headers, rows}. Include 8-12 realistic rows, `=` formulas (e.g. \"=B{row}*C{row}\"), and a final TOTAL row with \"=SUM(...)\". Do NOT set freeze_header unless asked. Add `chart` only if requested.",
         );
     }
 
