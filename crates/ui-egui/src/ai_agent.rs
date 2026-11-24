@@ -1508,14 +1508,10 @@ fn show_terminal_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t:
     ui.horizontal(|ui| {
         form_label(ui, label_w, "Model", t);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let scanning = app.ai_agent.cli_scanning_models || app.ai_agent.cli_status.is_connecting();
-            let probe_lbl = if app.ai_agent.cli_scanning_models { "…" } else { "Test" };
-            if ui
-                .add_enabled(!scanning, egui::Button::new(probe_lbl).small())
-                .on_hover_text("Optional: probe account quota across listed models")
-                .clicked()
-            {
-                start_cli_scan_all_models(&mut app.ai_agent, ctx.clone());
+            let scanning = app.ai_agent.cli_scanning_models;
+            let refresh_lbl = if scanning { "…" } else { "↻" };
+            if ui.add_enabled(!scanning, egui::Button::new(refresh_lbl).small()).on_hover_text("Refresh available CLI models").clicked() {
+                start_cli_refresh_models(&mut app.ai_agent, ctx.clone());
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let combo_w = (ui.available_width() - 4.0).max(80.0);
@@ -2284,8 +2280,9 @@ fn start_cli_verify(state: &mut AiAgentState, ctx: egui::Context) {
     }
 }
 
-/// Probe representative models for the selected CLI agent so the dropdown shows OK / X for each model!
-fn start_cli_scan_all_models(state: &mut AiAgentState, ctx: egui::Context) {
+/// Fast non-blocking refresh of available Terminal CLI models (`agy models` / `~/.codex/models_cache.json`).
+/// Never locks `Connect`, never sets `cli_status = Connecting`, and always clears `cli_scanning_models`.
+fn start_cli_refresh_models(state: &mut AiAgentState, ctx: egui::Context) {
     let cli = state.cli_agent;
     let cmd_str = if cli == CliAgent::Custom { state.custom_cli_cmd.trim().to_string() } else { cli.cmd_name().to_string() };
     if cmd_str.is_empty() {
@@ -2296,121 +2293,28 @@ fn start_cli_scan_all_models(state: &mut AiAgentState, ctx: egui::Context) {
     let cancel = Arc::new(AtomicBool::new(false));
     state.cli_verify_cancel = Arc::clone(&cancel);
     state.cli_scanning_models = true;
-    state.cli_status = ConnStatus::Connecting;
     state.error_notification = None;
-
-    let selected_model = state.cli_model.clone();
-    let models_to_check: Vec<String> = state.cli_models.iter().map(|m| m.id.clone()).collect();
 
     let (tx, rx) = channel();
     state.cli_verify_rx = Some(rx);
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = std::thread::Builder::new().name("ai-scan-cli-models".into()).spawn(move || {
-            if !check_internet_online(None) {
-                let _ = tx.send(WorkerEvent::ConnResult {
-                    mode: AgentMode::Terminal,
-                    result: Err("No internet connection detected.".into()),
-                    resolved_model: None,
-                    models: None,
-                });
-                let _ = tx.send(WorkerEvent::CliScanFinished);
-                ctx.request_repaint();
-                return;
-            }
-
+        let _ = std::thread::Builder::new().name("ai-refresh-cli-models".into()).spawn(move || {
             if cli == CliAgent::Agy {
                 ensure_clean_agy_mcp_config();
                 if let Some(discovered) = discover_agy_models(&cmd_str, &cancel) {
                     let _ = tx.send(WorkerEvent::CliModelsDiscovered { agent: cli, models: discovered });
-                    ctx.request_repaint();
                 }
             } else if cli == CliAgent::Codex
                 && let Some(discovered) = discover_codex_models_from_disk()
             {
                 let _ = tx.send(WorkerEvent::CliModelsDiscovered { agent: cli, models: discovered });
-                ctx.request_repaint();
             }
-
-            // Group models by family so we don't have to run 13 slow sequential probes when 4 family probes cover all tiers!
-            let mut family_results: std::collections::HashMap<String, Result<(), String>> = std::collections::HashMap::new();
-            let mut first_working: Option<(String, String)> = None;
-            let mut selected_working: Option<String> = None;
-            let mut last_err = String::from("No usable models found for your CLI account.");
-
-            // Check the currently selected model first so connection happens fast
-            let mut ordered = vec![selected_model.clone()];
-            for m in models_to_check {
-                if m != selected_model {
-                    ordered.push(m);
-                }
-            }
-
-            for m_id in ordered {
-                if cancel.load(Ordering::SeqCst) {
-                    return;
-                }
-                let fam = model_family_key(cli, &m_id);
-                let res = if let Some(cached) = family_results.get(&fam) {
-                    cached.clone()
-                } else {
-                    let r = verify_cli_model_usable(cli, &cmd_str, &m_id, &cancel).map(|info| {
-                        if first_working.is_none() {
-                            first_working = Some((m_id.clone(), info.clone()));
-                        }
-                        if m_id == selected_model {
-                            selected_working = Some(info);
-                        }
-                    });
-                    family_results.insert(fam, r.clone());
-                    r
-                };
-
-                match &res {
-                    Ok(()) => {
-                        if first_working.is_none() {
-                            first_working = Some((m_id.clone(), format!("{cmd_str} ({m_id}) [OK Verified]")));
-                        }
-                    }
-                    Err(e) => {
-                        last_err = e.clone();
-                    }
-                }
-
-                let _ = tx.send(WorkerEvent::CliModelVerified { agent: cli, model_id: m_id, usable: res });
-                ctx.request_repaint();
-            }
-
             let _ = tx.send(WorkerEvent::CliScanFinished);
-            if let Some(info) = selected_working {
-                let _ = tx.send(WorkerEvent::ConnResult {
-                    mode: AgentMode::Terminal,
-                    result: Ok(info),
-                    resolved_model: Some(selected_model),
-                    models: None,
-                });
-            } else if let Some((best_model, info)) = first_working {
-                let _ =
-                    tx.send(WorkerEvent::ConnResult { mode: AgentMode::Terminal, result: Ok(info), resolved_model: Some(best_model), models: None });
-            } else {
-                let _ = tx.send(WorkerEvent::ConnResult { mode: AgentMode::Terminal, result: Err(last_err), resolved_model: None, models: None });
-            }
             ctx.request_repaint();
         });
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn model_family_key(cli: CliAgent, model_id: &str) -> String {
-    if cli == CliAgent::Agy {
-        for suffix in ["-low", "-medium", "-high"] {
-            if let Some(stem) = model_id.strip_suffix(suffix) {
-                return stem.to_string();
-            }
-        }
-    }
-    model_id.to_string()
 }
 
 /// Scan installed Ollama models without connecting yet (or when Refresh/Scan is clicked).
@@ -2562,7 +2466,7 @@ fn verify_api_connection_auto_model(
 
     let mut last_err = String::from("Failed to verify API key.");
 
-    for candidate in &candidates {
+    for candidate in candidates.iter().take(3) {
         if cancel.load(Ordering::SeqCst) {
             return (Err("Verification cancelled.".into()), None, models);
         }
@@ -2571,7 +2475,7 @@ fn verify_api_connection_auto_model(
             "max_tokens": 6,
             "messages": [{"role": "user", "content": "ping"}]
         });
-        match http_post_json(&endpoint, provider, api_key, &body, cancel, false, 18) {
+        match http_post_json(&endpoint, provider, api_key, &body, cancel, false, 10) {
             Ok(resp) => {
                 if let Some(err) = resp.get("error") {
                     let msg = err.get("message").and_then(Value::as_str).or_else(|| err.as_str()).unwrap_or("API error");
@@ -2729,77 +2633,6 @@ fn discover_codex_models_from_disk() -> Option<Vec<(String, String)>> {
     }
 
     if list.is_empty() { None } else { Some(list) }
-}
-
-/// Verify whether a specific model on a Terminal CLI Agent can actually be used by the user's account!
-#[cfg(not(target_arch = "wasm32"))]
-fn verify_cli_model_usable(cli: CliAgent, cmd_name: &str, model_id: &str, cancel: &AtomicBool) -> Result<String, String> {
-    let work_dir = isolated_agent_workspace();
-    let probe_prompt = "Reply only with the single word OK";
-
-    let (args, stdin_bytes): (Vec<String>, Option<&[u8]>) = match cli {
-        CliAgent::Agy => {
-            ensure_clean_agy_mcp_config();
-            let mut a = vec![
-                "-p".to_string(),
-                probe_prompt.to_string(),
-                "--disable-slash-commands".to_string(),
-                "--dangerously-skip-permissions".to_string(),
-                "--effort".to_string(),
-                "low".to_string(),
-                "--print-timeout".to_string(),
-                "45s".to_string(),
-            ];
-            if !model_id.is_empty() && model_id != "default" {
-                a.push("--model".to_string());
-                a.push(model_id.to_string());
-            }
-            (a, None)
-        }
-        CliAgent::Claude => {
-            let mut a = vec![
-                "-p".to_string(),
-                "--tools".to_string(),
-                "".to_string(),
-                "--disable-slash-commands".to_string(),
-                "--strict-mcp-config".to_string(),
-                "--no-session-persistence".to_string(),
-                "--effort".to_string(),
-                "low".to_string(),
-            ];
-            if !model_id.is_empty() && model_id != "default" {
-                a.push("--model".to_string());
-                a.push(model_id.to_string());
-            }
-            (a, Some(probe_prompt.as_bytes()))
-        }
-        CliAgent::Codex => {
-            let mut a = vec![
-                "exec".to_string(),
-                "-c".to_string(),
-                "mcp_servers={}".to_string(),
-                "-c".to_string(),
-                "model_reasoning_effort=\"low\"".to_string(),
-                "--skip-git-repo-check".to_string(),
-            ];
-            if !model_id.is_empty() && model_id != "default" {
-                a.push("-m".to_string());
-                a.push(model_id.to_string());
-            }
-            a.push("-".to_string());
-            (a, Some(probe_prompt.as_bytes()))
-        }
-        CliAgent::Custom => (vec!["--version".to_string()], None),
-    };
-
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = run_process_cancellable_with_stdin(cmd_name, &arg_refs, stdin_bytes, work_dir.as_deref(), cancel, false, 60)?;
-
-    if let Some(err_msg) = detect_cli_output_error(&out) {
-        return Err(err_msg);
-    }
-
-    Ok(format!("{cmd_name} ({model_id}) [OK Verified]"))
 }
 
 /// Inspect CLI stdout/stderr for model access errors, quota errors, or print timeouts even if exit code was 0.
