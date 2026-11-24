@@ -1993,13 +1993,120 @@ pub(crate) fn extract_tool_invocations(raw: &str) -> (Vec<(String, Value)>, Stri
     (calls, clean.trim().to_string())
 }
 
+/// Rewrite same-column aggregate ranges inside a report total/subtotal formula (`=SUM(E3:E12)`)
+/// before `home.insertRows(1, top_rows)` shifts rows down, preventing `#CIRC!` circular references
+/// and off-by-one totals when a model counts title/spacer rows inconsistently with `{row}`.
+fn normalize_total_range_formula(formula: &str, base_row_1: u32, is_flat_grand_total: bool) -> String {
+    if base_row_1 <= 2 {
+        return formula.to_string();
+    }
+    let last_data_row = base_row_1 - 1;
+    let bytes = formula.as_bytes();
+    let mut out = String::with_capacity(formula.len() + 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || {
+            let p = bytes[i - 1] as char;
+            !p.is_ascii_alphanumeric() && p != '_'
+        };
+        if prev_ok {
+            // Try matching `<col1><row1>:<col2><row2>` (with optional `$` anchors).
+            let mut j = i;
+            let abs_c1 = if j < bytes.len() && bytes[j] == b'$' {
+                j += 1;
+                "$"
+            } else {
+                ""
+            };
+            let c1_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_alphabetic() {
+                j += 1;
+            }
+            let c1 = &formula[c1_start..j];
+            let abs_r1 = if j < bytes.len() && bytes[j] == b'$' {
+                j += 1;
+                "$"
+            } else {
+                ""
+            };
+            let r1_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+                j += 1;
+            }
+            let r1_str = &formula[r1_start..j];
+            if (1..=3).contains(&c1.len()) && !r1_str.is_empty() && j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                let abs_c2 = if j < bytes.len() && bytes[j] == b'$' {
+                    j += 1;
+                    "$"
+                } else {
+                    ""
+                };
+                let c2_start = j;
+                while j < bytes.len() && (bytes[j] as char).is_ascii_alphabetic() {
+                    j += 1;
+                }
+                let c2 = &formula[c2_start..j];
+                let abs_r2 = if j < bytes.len() && bytes[j] == b'$' {
+                    j += 1;
+                    "$"
+                } else {
+                    ""
+                };
+                let r2_start = j;
+                while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+                    j += 1;
+                }
+                let r2_str = &formula[r2_start..j];
+                let next_ok = j >= bytes.len() || {
+                    let nx = bytes[j] as char;
+                    !nx.is_ascii_alphanumeric() && nx != '_' && nx != '('
+                };
+                if next_ok
+                    && c1.eq_ignore_ascii_case(c2)
+                    && let (Ok(r1), Ok(r2)) = (r1_str.parse::<u32>(), r2_str.parse::<u32>())
+                    && r1 <= r2
+                {
+                    if is_flat_grand_total {
+                        out.push_str(&format!("{abs_c1}{c1}{abs_r1}2:{abs_c2}{c2}{abs_r2}{last_data_row}"));
+                        i = j;
+                        continue;
+                    }
+                    if r2 >= base_row_1 {
+                        let excess = r2 - last_data_row;
+                        let new_r1 = r1.saturating_sub(excess).max(2);
+                        let new_r2 = last_data_row.max(new_r1);
+                        out.push_str(&format!("{abs_c1}{c1}{abs_r1}{new_r1}:{abs_c2}{c2}{abs_r2}{new_r2}"));
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = formula[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Normalize formulas inside `create_report` rows before writing at `A2`:
 /// 1. Expands `{row}` placeholders (e.g. `"=B{row}*C{row}"` -> `"=B2*C2"` for `rows[0]`).
 /// 2. If `top_rows > 0` and the model wrote formulas assuming the title/subtitle/spacer rows were
 ///    already above the header (e.g. `rows[0]` references row `2 + top_rows` such as `=B4*C4` when
 ///    `top_rows == 2`), shifts those row references down by `top_rows` BEFORE `insert_rows(1, top_rows)`
 ///    runs, so the final shifted sheet formulas land on the exact right rows!
+/// 3. Guarantees TOTAL/subtotal `=SUM(...)` ranges never include their own row (`#CIRC!`) or miss
+///    the first data row when a model mixes `{row}` row formulas with pre-shifted `SUM` bounds.
 pub(crate) fn normalize_report_rows_formulas(rows: &[Vec<Value>], top_rows: u32) -> Vec<Vec<Value>> {
+    let sections = report_section_flags(rows);
+    let has_sections = sections.iter().any(|&s| s);
+    let labels: Vec<Option<String>> = rows.iter().map(|row| row.first().and_then(Value::as_str).map(str::to_string)).collect();
+    let roles = report_row_roles(&labels, &sections);
+
     // Detect whether the first formula data row pre-counted `top_rows` (e.g. references row `2 + top_rows`).
     let pre_shifted = if top_rows > 0 {
         rows.iter()
@@ -2032,6 +2139,7 @@ pub(crate) fn normalize_report_rows_formulas(rows: &[Vec<Value>], top_rows: u32)
         .enumerate()
         .map(|(idx, row)| {
             let base_row_1 = 2 + idx as u32;
+            let is_flat_grand_total = !has_sections && roles.get(idx) == Some(&ReportRowRole::GrandTotal);
             row.iter()
                 .map(|cell| {
                     let Some(s) = cell.as_str() else { return cell.clone() };
@@ -2039,13 +2147,17 @@ pub(crate) fn normalize_report_rows_formulas(rows: &[Vec<Value>], top_rows: u32)
                     if !trimmed.starts_with('=') {
                         return cell.clone();
                     }
-                    if trimmed.contains("{row}") {
-                        return Value::String(trimmed.replace("{row}", &base_row_1.to_string()));
+                    let mut normalized = if trimmed.contains("{row}") {
+                        trimmed.replace("{row}", &base_row_1.to_string())
+                    } else if pre_shifted && top_rows > 0 {
+                        shift_formula_rows_down(trimmed, top_rows)
+                    } else {
+                        trimmed.to_string()
+                    };
+                    if normalized.contains(':') {
+                        normalized = normalize_total_range_formula(&normalized, base_row_1, is_flat_grand_total);
                     }
-                    if pre_shifted && top_rows > 0 {
-                        return Value::String(shift_formula_rows_down(trimmed, top_rows));
-                    }
-                    cell.clone()
+                    Value::String(normalized)
                 })
                 .collect()
         })
@@ -2575,5 +2687,17 @@ mod tests {
         assert_eq!(norm2[0][3], json!("=B2*C2"));
         assert_eq!(norm2[1][3], json!("=B3*C3"));
         assert_eq!(norm2[2][3], json!("=SUM(D2:D3)"));
+
+        // Mixed `{row}` data rows + off-by-one/pre-shifted TOTAL `=SUM(E3:E12)` must never cause `#CIRC!` after inserting 2 top rows.
+        let mixed_circ = vec![
+            vec![json!("Laptop"), json!("Komputer"), json!(5), json!(12500), json!("=C{row}*D{row}")],
+            vec![json!("Phone"), json!("Handphone"), json!(10), json!(6800), json!("=C{row}*D{row}")],
+            vec![json!("TOTAL"), Value::Null, json!("=SUM(C3:C4)"), Value::Null, json!("=SUM(E4:E5)")],
+        ];
+        let norm3 = normalize_report_rows_formulas(&mixed_circ, 2);
+        assert_eq!(norm3[0][4], json!("=C2*D2"));
+        assert_eq!(norm3[1][4], json!("=C3*D3"));
+        assert_eq!(norm3[2][2], json!("=SUM(C2:C3)"));
+        assert_eq!(norm3[2][4], json!("=SUM(E2:E3)"));
     }
 }

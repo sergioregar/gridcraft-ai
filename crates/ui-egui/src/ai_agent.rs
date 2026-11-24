@@ -248,12 +248,15 @@ impl CliAgent {
         let pairs: &[(&str, &str)] = match self {
             CliAgent::Agy => &[
                 ("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)"),
-                ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
-                ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
-                ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+                ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
                 ("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
-                ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
+                ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+                ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
                 ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+                ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
+                ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+                ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+                ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
                 ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
                 ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
                 ("gpt-oss-120b-medium", "GPT-OSS 120B"),
@@ -680,6 +683,22 @@ impl AiAgentState {
             self.cli_scanning_models = false;
             self.disconnect_mode(AgentMode::Terminal, None);
         }
+    }
+
+    /// Connect the Terminal CLI backend programmatically (used by automation & end-to-end QA).
+    pub fn connect_terminal(&mut self, agent: CliAgent, model: &str, ctx: egui::Context) {
+        self.mode = AgentMode::Terminal;
+        self.set_cli_agent(agent);
+        if !model.trim().is_empty() {
+            self.cli_model = model.trim().to_string();
+        }
+        start_cli_verify(self, ctx);
+    }
+
+    /// Submit a chat prompt to the active connected backend (used by automation & end-to-end QA).
+    pub fn submit_prompt(&mut self, prompt: String, ctx: egui::Context) {
+        self.voice_status = None;
+        send_chat_prompt(self, prompt, ctx);
     }
 
     /// Status for a given mode.
@@ -3112,6 +3131,28 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
             let failed = results.iter().filter(|r| r.get("ok").and_then(Value::as_bool) != Some(true)).count();
             Some(json!({"ok": true, "result": {"ran": results.len(), "failed": failed, "results": results}}))
         }
+        "ai.ensure_filter" => {
+            let Some(range_str) = params.get("range").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                return Some(json!({"ok": false, "error": "missing `range`"}));
+            };
+            let (_, body) = split_sheet(range_str);
+            let Some(target) = RangeRef::parse(body) else {
+                return Some(json!({"ok": false, "error": format!("invalid range `{range_str}`")}));
+            };
+            let already_ok =
+                app.session.active().and_then(|d| d.wb.active()).and_then(|sh| sh.autofilter.as_ref()).is_some_and(|af| af.range == target);
+            if !already_ok {
+                // If a stale AutoFilter exists on a different range (e.g. `A1:A1`), toggle it off first.
+                let has_other = app.session.active().and_then(|d| d.wb.active()).is_some_and(|sh| sh.autofilter.is_some());
+                if has_other {
+                    let _ = app.run("data.filter", json!({}));
+                }
+                if let Err(e) = app.run("data.filter", json!({"range": target.a1()})) {
+                    return Some(json!({"ok": false, "error": e}));
+                }
+            }
+            Some(json!({"ok": true, "result": {"range": target.a1()}}))
+        }
         _ => None,
     }
 }
@@ -4436,9 +4477,18 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
             title: format!("{} Trend by {}", join_headers(&detail_cols), cat.header),
         });
     } else if all_metrics.len() >= 2 {
-        let m0 = all_metrics[0];
-        let m1 = all_metrics.get(1).copied().unwrap_or(m0);
-        let m2 = all_metrics.get(2).copied().or_else(|| total_cols.first().copied()).unwrap_or(m1);
+        // When columns have incompatible scales (e.g. Qty vs Price vs Total), lead with Total/summary
+        // KPI metrics instead of raw small-scale counts like Qty!
+        let mut prioritized: Vec<&DetectedCol> = Vec::with_capacity(all_metrics.len());
+        prioritized.extend(total_cols.iter().copied());
+        for m in &all_metrics {
+            if !prioritized.iter().any(|p| p.col == m.col) {
+                prioritized.push(*m);
+            }
+        }
+        let m0 = prioritized[0];
+        let m1 = prioritized.get(1).copied().unwrap_or(m0);
+        let m2 = prioritized.get(2).copied().unwrap_or(m1);
 
         specs.push(ComparisonSpec {
             chart_type: "column".into(),
@@ -4452,9 +4502,9 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
             chart_type: "doughnut".into(),
             subtype: String::new(),
             cat_col: cat.col,
-            val_cols: vec![m2.col],
-            multi_range: make_multi_range(cat, &[m2]),
-            title: format!("{} Share by {}", m2.header, cat.header),
+            val_cols: vec![m0.col],
+            multi_range: make_multi_range(cat, &[m0]),
+            title: format!("{} Share by {}", m0.header, cat.header),
         });
         specs.push(ComparisonSpec {
             chart_type: "bar".into(),
@@ -4468,9 +4518,9 @@ fn build_comparison_visual_plan(table: &DetectedTable) -> Vec<ComparisonSpec> {
             chart_type: "line".into(),
             subtype: "markers".into(),
             cat_col: cat.col,
-            val_cols: vec![m0.col],
-            multi_range: make_multi_range(cat, &[m0]),
-            title: format!("{} Trend by {}", m0.header, cat.header),
+            val_cols: vec![m2.col],
+            multi_range: make_multi_range(cat, &[m2]),
+            title: format!("{} Trend by {}", m2.header, cat.header),
         });
     } else {
         let m = all_metrics[0];
@@ -5120,18 +5170,22 @@ fn smart_insert_chart(
         }
     }
 
-    // If `chosen_val_cols` is still empty or spans incompatible columns, check `title` for column header matches
-    if chosen_val_cols.is_empty()
-        && let Some(t_str) = raw_title
-    {
-        let t_low = t_str.to_ascii_lowercase();
+    // If `chosen_val_cols` is still empty, match column headers or sales/total keywords from `title` or user prompt.
+    if chosen_val_cols.is_empty() {
+        let search_text = format!("{} {}", raw_title.unwrap_or(""), turn_ctx.user_prompt).to_ascii_lowercase();
         for tc in &table.columns {
             if matches!(tc.kind, ColKind::Numeric | ColKind::Total | ColKind::Rate) {
                 let h_low = tc.header.to_ascii_lowercase();
-                if !h_low.is_empty() && t_low.contains(&h_low) {
+                if !h_low.is_empty() && search_text.contains(&h_low) {
                     chosen_val_cols.push(tc.col);
                 }
             }
+        }
+        if chosen_val_cols.is_empty()
+            && ["penjualan", "sales", "revenue", "pendapatan", "omzet", "total"].iter().any(|k| search_text.contains(k))
+            && let Some(tot) = table.columns.iter().find(|c| c.kind == ColKind::Total)
+        {
+            chosen_val_cols.push(tot.col);
         }
     }
 
@@ -5878,8 +5932,13 @@ fn execute_mcp_tool(
             exec(command, p)
         }
         "filter_range" | "filter" => {
+            let wants_clear = a.get("clear").and_then(Value::as_bool) == Some(true);
+            if wants_clear && a.get("column").is_none() {
+                return exec("data.clearFilter", json!({}));
+            }
             let mut p = json!({});
-            if let Some(r_str) = resolve_semantic_range(control_tx, ctx, a.get("range").and_then(Value::as_str), false) {
+            if let Some(r_str) = resolve_semantic_range(control_tx, ctx, a.get("range").and_then(Value::as_str), true) {
+                let _ = call_control(control_tx, ctx, "ai.ensure_filter", json!({"range": r_str}));
                 p["range"] = json!(r_str);
             }
             if let Some(col_str) = a.get("column").and_then(Value::as_str) {
@@ -6309,6 +6368,7 @@ fn create_report_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::C
             json!({"range": ranges.join(","), "type": chart_type, "title": chart_title, "at": anchor, "width": 520, "height": 320}),
         );
     }
+    exec.run("selection.set", json!({"cell": format!("A{header_row}")}));
     exec.flush("Create Report");
 
     Ok(json!({
