@@ -4,6 +4,7 @@
 pub mod analysis;
 pub mod controls;
 pub mod data;
+pub mod dispatch;
 pub mod draw;
 pub mod edit;
 pub mod equation;

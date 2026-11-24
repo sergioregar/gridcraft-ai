@@ -114,6 +114,11 @@ pub(crate) fn resolve_command_id(catalog: &[CommandInfo], wanted: &str) -> Resul
     if let Some(hit) = catalog.iter().find(|c| c.id.eq_ignore_ascii_case(raw)) {
         return Ok(hit.id.clone());
     }
+    if let Some(alias_id) = gridcraft_engine::resolve_command_alias(raw)
+        && let Some(hit) = catalog.iter().find(|c| c.id.eq_ignore_ascii_case(alias_id))
+    {
+        return Ok(hit.id.clone());
+    }
 
     let lower = raw.to_ascii_lowercase();
     let suffix = format!(".{lower}");
@@ -223,10 +228,8 @@ pub(crate) const UNIMPLEMENTED_COMMANDS: &[(&str, &str)] = &[
     ("insert.screenshot", "Screenshot"),
     ("insert.map", "Maps"),
     ("insert.timeline", "Timeline"),
-    ("insert.wordArt", "WordArt"),
     ("insert.signatureLine", "Signature Line"),
     ("insert.object", "Object"),
-    ("insert.equation", "Equation"),
     ("data.fromWeb", "From Web"),
     ("data.stocks", "Stocks"),
     ("data.geography", "Geography"),
@@ -681,6 +684,9 @@ pub(crate) const UI_METHODS: &[&str] = &[
     "ui.inspect",
     "ui.ribbon",
     "ui.set",
+    "ui.backstage",
+    "ui.pythonMode",
+    "ui.object.select",
     "ui.message.dismiss",
     "ui.dialog",
     "ui.dialog.set",
@@ -731,6 +737,24 @@ pub(crate) fn tool_names(full_access: bool, allow_ui: bool) -> Vec<&'static str>
             "layout_sheet",
             "undo",
             "redo",
+            "manage_sheets",
+            "manage_rows_columns",
+            "edit_range",
+            "find_replace",
+            "manage_table",
+            "manage_chart",
+            "manage_pivot",
+            "manage_slicer",
+            "conditional_format",
+            "insert_sparkline",
+            "data_tools",
+            "manage_formulas",
+            "analyze_data",
+            "manage_review",
+            "insert_object",
+            "configure_view",
+            "page_layout",
+            "run_automation",
         ]);
         if allow_ui {
             names.push("ui_control");
@@ -817,7 +841,7 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "format_range",
-                "description": "Common formatting in one call: bold, italic, underline, fontName, fontSize, fontColor ('#RRGGBB'), fillColor ('#RRGGBB'), numberFormat ('Currency', '#,##0', '0%'), horizontalAlign ('left'|'center'|'right'), wrapText, borders ('all'|'outside'|'bottom'|'topBottom'|'topThickBottom'|'topDoubleBottom'|'none'). Omit `range` to target the active table/selection, or pass 'header' / 'totals' / 'table' / A1 range.",
+                "description": "Common formatting in one call: bold, italic, underline, strikethrough, fontName, fontSize, fontColor ('#RRGGBB'), fillColor ('#RRGGBB'), numberFormat ('Currency', '#,##0', '0%'), horizontalAlign ('left'|'center'|'right'|'justify'), verticalAlign ('top'|'middle'|'bottom'), wrapText, shrinkToFit, indent, orientation, cellStyle, lockCell, borders. Omit `range` to target the active table/selection, or pass 'header' / 'totals' / 'table' / A1 range.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -825,14 +849,21 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
                         "bold": {"type": "boolean"},
                         "italic": {"type": "boolean"},
                         "underline": {"type": "boolean"},
+                        "strikethrough": {"type": "boolean"},
                         "fontName": {"type": "string"},
                         "fontSize": {"type": "number"},
                         "fontColor": {"type": "string"},
                         "fillColor": {"type": "string"},
                         "numberFormat": {"type": "string"},
                         "horizontalAlign": {"type": "string", "enum": ["left", "center", "right", "justify"]},
+                        "verticalAlign": {"type": "string", "enum": ["top", "middle", "bottom"]},
                         "wrapText": {"type": "boolean"},
-                        "borders": {"type": "string"}
+                        "shrinkToFit": {"type": "boolean"},
+                        "indent": {"type": "integer"},
+                        "orientation": {"description": "Angle -90..90 or 'vertical'"},
+                        "cellStyle": {"type": "string"},
+                        "lockCell": {"type": "boolean"},
+                        "borders": {"description": "Border preset name or {preset, style?, color?}"}
                     }
                 }
             }
@@ -1124,12 +1155,110 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
                 }
             }
         }));
+        let domain_schema = |name: &str, desc: &str| {
+            let actions = gridcraft_engine::domain_tool_actions(name);
+            json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": desc,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"type": "string", "enum": actions, "description": "Action to perform"},
+                            "params": {"type": "object", "description": "Action parameters (may also be passed flat beside `action`)"}
+                        },
+                        "required": ["action"]
+                    }
+                }
+            })
+        };
+        for (name, desc) in [
+            ("manage_sheets", "Manage sheets: add, delete, rename, activate, next, previous, move, copy, hide, unhide, tab_color."),
+            (
+                "manage_rows_columns",
+                "Rows/columns/merges: insert/delete/hide/unhide/resize/autofit rows or columns, insert/delete cells, move columns, merge/unmerge.",
+            ),
+            (
+                "edit_range",
+                "Range editing & clipboard: clear_all/contents/formats/comments/hyperlinks, copy, cut, paste, paste_special, fill_down/up/left/right/series, auto_fill, flash_fill, range_fill, move_range, format_painter, selection_stats.",
+            ),
+            ("find_replace", "Search & navigate: find, replace, go_to (cell/range/name), go_to_special (blanks/formulas/errors/constants/...)."),
+            (
+                "manage_table",
+                "Excel table operations: format_as_table, rename, resize, style, total_row, total_function, header_row, banded_rows/columns, first/last_column, remove_duplicates, convert_to_range, insert_slicer, summarize_pivot.",
+            ),
+            (
+                "manage_chart",
+                "Chart customization: set, change_type, change_colors, add_element (title/legend/dataLabels/trendline/dataTable), quick_layout, select_data, set_values_range, switch_row_column, format_selection, shape_fill/outline, move, delete, recommendations.",
+            ),
+            (
+                "manage_pivot",
+                "PivotTables & PivotCharts: create, list, fields, add/remove/move_field, value_settings, filter, sort, group, collapse, layout, report_layout, style, subtotals, grand_totals, calculated_field, change_source, options, show_details, refresh, delete, pivot_chart, recommended.",
+            ),
+            ("manage_slicer", "Slicers: insert, toggle, clear, select_all, delete."),
+            (
+                "conditional_format",
+                "Conditional formatting: add (cellIs/expression/containsText/top10/aboveAverage/duplicate/colorScale/dataBar/iconSet), clear, manage.",
+            ),
+            (
+                "data_tools",
+                "Data tools: remove_duplicates, text_to_columns, flash_fill, validation, validate, validation_list, circle_invalid, advanced_filter, clear_filter, reapply_filter, group, ungroup, show/hide_detail, show_levels, outline_settings, subtotal, consolidate, from_table_range, from_text_csv, get_data, queries_connections, refresh_all.",
+            ),
+            (
+                "manage_formulas",
+                "Formulas & names: define_name, delete_name, list_names, create_from_selection, paste_name, auto_sum, calculate_now/sheet, calculation_options, convert_to_number, show_formulas, trace/select precedents/dependents/error, remove_arrows, error_checking, evaluate_steps, watch_window.",
+            ),
+            (
+                "analyze_data",
+                "What-if, Forecast, Solver & Analysis ToolPak: goal_seek, data_table, scenario_add/show/delete/list/summary, forecast_sheet, solver, solver_report/save_model/load_model/reset, analysis_toolpak (descriptive/regression/anova/correlation/tTest/histogram/...).",
+            ),
+            (
+                "manage_review",
+                "Review & protection: new/reply/resolve/delete/next/previous/show comments, new/show/convert notes, protect_sheet, unprotect_sheet, protect_workbook, workbook_statistics, check_accessibility, spelling, change_spelling, add_to_dictionary, thesaurus.",
+            ),
+            (
+                "insert_object",
+                "Objects, links, controls & draw: shape, text_box, set_text, picture, hyperlink, open_link, symbol, icon, equation, edit_equation, word_art, format_word_art, checkbox, toggle_checkbox, button, slider, spin_button, control_*, ink_stroke, ink_to_shape, draw_*, move, delete, set_anchor_mode, align, group, rotate, bring_forward, send_backward, selection_pane.",
+            ),
+            (
+                "configure_view",
+                "View & windows: freeze_panes, freeze_top_row, freeze_first_column, unfreeze_panes, split, zoom, zoom_100, zoom_to_selection, gridlines, headings, formula_bar, show_zeros, right_to_left, show_sheet_tabs/outline_symbols/objects, ruler, normal, page_layout, page_break_preview, custom_views, status_bar, window management.",
+            ),
+            (
+                "page_layout",
+                "Page setup, themes & export: page_setup, orientation, margins, size, print_area, print_titles, header_footer, scale_to_fit, breaks, print_gridlines/headings, background, theme, theme_colors/fonts/effects, print_preview, print, export_pdf, export_csv, export_html, save_bytes, properties, file_options, close_workbook.",
+            ),
+            (
+                "run_automation",
+                "Automation: python_set, python_output, macro_list/get/save/run/check/delete/rename/record/debug, script_list/new/run/delete, record_actions, trust_scripts, stop_action, history_list.",
+            ),
+        ] {
+            tools.push(domain_schema(name, desc));
+        }
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "insert_sparkline",
+                "description": "Insert an in-cell sparkline (line, column, winLoss) for `range` at `location`.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "range": {"type": "string", "description": "Source data range, e.g. 'B2:M2'"},
+                        "location": {"type": "string", "description": "Target cell(s), e.g. 'N2'"},
+                        "type": {"type": "string", "enum": ["line", "column", "winLoss"]},
+                        "markers": {"type": "boolean"}
+                    },
+                    "required": ["range", "location"]
+                }
+            }
+        }));
         if allow_ui {
             tools.push(json!({
                 "type": "function",
                 "function": {
                     "name": "ui_control",
-                    "description": "Reach UI-only actions the command catalog cannot express. Methods: ui.inspect; ui.ribbon {tab}; ui.set {dark,formulaBar,ribbonCollapsed,animations}; ui.message.dismiss; ui.dialog {name} + ui.dialog.set {field,value} + ui.dialog.cancel (dialogs cannot be confirmed here - pass full params to the equivalent command instead); app.language.set {language: code|name}; app.language.english; app.language.japanese; engine.journal; selection.stats; document.inspect; sheet.read {range,sheet}; cell.get {cell}. Read-only methods are safe at any time.",
+                    "description": "Reach UI-only actions the command catalog cannot express. Methods: ui.inspect; ui.ribbon {tab}; ui.set {dark,formulaBar,ribbonCollapsed,animations,interfaceScale}; ui.backstage {page}; ui.pythonMode {on}; ui.object.select {id,kind}; ui.message.dismiss; ui.dialog {name} + ui.dialog.set {field,value} + ui.dialog.cancel (dialogs cannot be confirmed here - pass full params to the equivalent command instead); app.language.set {language: code|name}; app.language.english; app.language.japanese; engine.journal; selection.stats; document.inspect; sheet.read {range,sheet}; cell.get {cell}. Read-only methods are safe at any time.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -1474,8 +1603,46 @@ pub(crate) fn openai_tools_slm() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "manage_sheets",
+                "description": "Manage sheets: action=add|delete|rename|activate|move|copy|hide|unhide|tab_color (with name?, sheet?, to?, color?).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["add", "delete", "rename", "activate", "next", "previous", "move", "copy", "hide", "unhide", "tab_color"]},
+                        "name": {"type": "string"},
+                        "sheet": {},
+                        "to": {"type": "integer"},
+                        "color": {"type": "string"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "manage_rows_columns",
+                "description": "Insert/delete/hide/unhide/resize/autofit rows or columns, or merge/unmerge cells.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["insert_rows", "delete_rows", "insert_columns", "delete_columns", "row_height", "column_width", "autofit_columns", "autofit_rows", "hide_rows", "unhide_rows", "hide_columns", "unhide_columns", "merge", "merge_center", "unmerge"]},
+                        "rows": {"type": "string"},
+                        "cols": {"type": "string"},
+                        "range": {"type": "string"},
+                        "count": {"type": "integer"},
+                        "chars": {"type": "number"},
+                        "points": {"type": "number"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "execute_command",
-                "description": "Run any GridCraft command id (e.g. 'view.freezePanes', 'data.removeDuplicates', 'edit.undo', 'file.exportPdf') with `params`.",
+                "description": "Run ANY GridCraft command id or alias (e.g. 'home.insertSheet'/'sheet.add', 'view.freezePanes'/'freeze', 'insert.pivotTable', 'data.removeDuplicates', 'file.exportPdf') with `params`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1885,6 +2052,24 @@ const KNOWN_MCP_TOOLS: &[&str] = &[
     "layout_sheet",
     "undo",
     "redo",
+    "manage_sheets",
+    "manage_rows_columns",
+    "edit_range",
+    "find_replace",
+    "manage_table",
+    "manage_chart",
+    "manage_pivot",
+    "manage_slicer",
+    "conditional_format",
+    "insert_sparkline",
+    "data_tools",
+    "manage_formulas",
+    "analyze_data",
+    "manage_review",
+    "insert_object",
+    "configure_view",
+    "page_layout",
+    "run_automation",
     "ui_control",
 ];
 

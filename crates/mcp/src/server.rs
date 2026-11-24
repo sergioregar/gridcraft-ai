@@ -16,12 +16,16 @@ pub use craft_mcp_server::{PROTOCOL_VERSION, SUPPORTED_VERSIONS};
 pub(crate) const MAX_LINE: usize = 16 * 1024 * 1024;
 
 const INSTRUCTIONS: &str = "GridCraft is a spreadsheet app (an Excel clone). Cells use A1 notation (\"B2\", \"A1:D10\", \
-\"Sheet2!A1:B3\"). Every action is a command: find ids and parameters with list_commands and run any of them with \
-execute_command. Convenience tools cover the common flow: write_range / set_cell to enter values and formulas (strings \
-starting with = are formulas), read_range / get_cell to read computed values back, format_range, create_table, \
-insert_chart, sort_range, filter, evaluate_formula (try a formula without changing the sheet), undo / redo, \
-open_workbook / save_workbook. inspect_workbook summarizes sheets, used ranges, tables, charts and names. \
-list_functions lists the worksheet functions.";
+\"Sheet2!A1:B3\"). Every GridCraft feature is directly accessible via domain tools: write_range / set_cell / read_range / \
+get_cell / format_range / edit_range / find_replace / select / undo / redo; manage_sheets / manage_rows_columns; \
+create_table / manage_table / sort_range / filter / data_tools; insert_chart / manage_chart / insert_sparkline / \
+conditional_format / manage_pivot / manage_slicer; manage_formulas / evaluate_formula / list_functions; analyze_data \
+(Goal Seek, Scenarios, Data Table, Forecast Sheet, Solver, Analysis ToolPak); manage_review (comments, notes, protect, \
+spelling, accessibility); insert_object (shapes, text boxes, pictures, hyperlinks, equations, WordArt, controls, ink); \
+configure_view / page_layout (themes, print, PDF/CSV/HTML export); run_automation (Python cells, macros, scripts); \
+open_workbook / save_workbook / new_workbook / inspect_workbook; ui_control / screenshot (desktop). \
+For any of the 388+ commands directly, use list_commands, describe_command, execute_command (aliases like sheet.add work), \
+or execute_commands (batch).";
 
 /// Resource URIs.
 pub const WORKBOOK_URI: &str = "gridcraft://workbook";

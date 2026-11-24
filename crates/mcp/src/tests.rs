@@ -734,3 +734,352 @@ fn stdio_cancel_and_batch_transcript() {
     assert_eq!(replies[2], json!([{"jsonrpc": "2.0", "id": 2, "result": {}}]));
     assert_eq!(replies[3], json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
 }
+
+#[test]
+fn qa_every_mcp_tool_and_feature_domain_works_end_to_end() {
+    use std::collections::BTreeSet;
+
+    let mut s = server();
+    let all_tools: BTreeSet<String> = tool_definitions().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(all_tools.len(), 43, "expected 43 MCP tools, got {}: {all_tools:?}", all_tools.len());
+    let mut tested: BTreeSet<String> = BTreeSet::new();
+
+    let mut run_ok = |s: &mut Server, name: &str, args: Value| -> Value {
+        tested.insert(name.to_string());
+        ok(s, name, args)
+    };
+
+    // 1. Discovery, windows & core workbook tools
+    assert!(!run_ok(&mut s, "list_windows", json!({})).as_array().unwrap().is_empty());
+    assert!(run_ok(&mut s, "list_commands", json!({"search": "pivot"})).as_array().unwrap().len() >= 10);
+    let desc_alias = run_ok(&mut s, "describe_command", json!({"command": "sheet.add"}));
+    assert_eq!(desc_alias["id"], "home.insertSheet", "alias sheet.add must resolve to home.insertSheet");
+    assert!(run_ok(&mut s, "list_functions", json!({"search": "SUMIFS"})).as_array().unwrap().iter().any(|f| f["name"] == "SUMIFS"));
+
+    // 2. Intuitive aliases in execute_command & batch execute_commands
+    run_ok(&mut s, "execute_command", json!({"command": "sheet.add", "params": {"name": "AliasSheet"}}));
+    let batch = run_ok(
+        &mut s,
+        "execute_commands",
+        json!({
+            "commands": [
+                {"command": "sheet.activate", "params": {"sheet": "Sheet1"}},
+                {"command": "cell.set", "params": {"cell": "A1", "input": "Hello"}},
+                {"command": "bold", "params": {"range": "A1", "on": true}},
+                {"command": "freeze", "params": {"cell": "A2"}},
+                {"command": "unfreeze"}
+            ],
+            "stopOnError": true
+        }),
+    );
+    assert_eq!(batch["failed"], 0, "batch failed: {batch}");
+
+    // 3. manage_sheets (all actions)
+    run_ok(&mut s, "manage_sheets", json!({"action": "add", "name": "TempSheet"}));
+    run_ok(&mut s, "manage_sheets", json!({"action": "rename", "sheet": "TempSheet", "name": "RenamedSheet"}));
+    run_ok(&mut s, "manage_sheets", json!({"action": "tab_color", "sheet": "RenamedSheet", "color": "#2E7D32"}));
+    run_ok(&mut s, "manage_sheets", json!({"action": "copy", "sheet": "RenamedSheet", "to": 0}));
+    run_ok(&mut s, "manage_sheets", json!({"action": "move", "sheet": "RenamedSheet", "to": 1}));
+    run_ok(&mut s, "manage_sheets", json!({"action": "hide", "sheet": "RenamedSheet"}));
+    run_ok(&mut s, "manage_sheets", json!({"action": "unhide", "sheet": "RenamedSheet"}));
+    run_ok(&mut s, "manage_sheets", json!({"action": "activate", "sheet": "Sheet1"}));
+    run_ok(&mut s, "manage_sheets", json!({"action": "next"}));
+    run_ok(&mut s, "manage_sheets", json!({"action": "previous"}));
+    run_ok(&mut s, "manage_sheets", json!({"action": "delete", "sheet": "AliasSheet"}));
+    run_ok(&mut s, "manage_sheets", json!({"action": "activate", "sheet": "Sheet1"}));
+
+    // 4. Data writing, reading, formulas, select, extended format_range
+    run_ok(
+        &mut s,
+        "write_range",
+        json!({
+            "range": "A1",
+            "values": [
+                ["Region", "Product", "Qty", "Price", "Total"],
+                ["East", "Laptop", 2, 1500, "=C2*D2"],
+                ["West", "Mouse", 10, 40, "=C3*D3"],
+                ["East", "Monitor", 4, 300, "=C4*D4"],
+                ["West", "Laptop", 3, 1500, "=C5*D5"]
+            ]
+        }),
+    );
+    run_ok(&mut s, "set_cell", json!({"cell": "A6", "input": "TOTAL"}));
+    run_ok(&mut s, "set_cell", json!({"cell": "E6", "input": "=SUM(E2:E5)"}));
+    assert_eq!(run_ok(&mut s, "get_cell", json!({"cell": "E6"}))["value"], json!(9100.0));
+    assert_eq!(run_ok(&mut s, "read_range", json!({"range": "E2:E5"}))["values"][0][0], json!(3000.0));
+    assert_eq!(run_ok(&mut s, "evaluate_formula", json!({"formula": "=AVERAGE(E2:E5)"}))["result"], json!(2275.0));
+    run_ok(&mut s, "select", json!({"range": "A1:E5"}));
+
+    let fmt = run_ok(
+        &mut s,
+        "format_range",
+        json!({
+            "range": "A1:E1",
+            "bold": true,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false,
+            "fontName": "Calibri",
+            "fontSize": 11,
+            "fontColor": "#FFFFFF",
+            "fillColor": "#1D6F42",
+            "horizontalAlign": "center",
+            "verticalAlign": "middle",
+            "wrapText": false,
+            "shrinkToFit": false,
+            "indent": 0,
+            "borders": {"preset": "bottom", "style": "thin", "color": "#94A3B8"},
+            "lockCell": true
+        }),
+    );
+    assert!(fmt["applied"].as_array().unwrap().len() >= 10, "{fmt}");
+
+    // 5. manage_rows_columns
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "row_height", "rows": "1:1", "points": 24}));
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "column_width", "cols": "A:E", "chars": 16}));
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "autofit_columns", "cols": "A:E"}));
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "autofit_rows", "rows": "1:6"}));
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "hide_rows", "rows": "6:6"}));
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "unhide_rows", "rows": "6:6"}));
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "hide_columns", "cols": "E:E"}));
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "unhide_columns", "cols": "E:E"}));
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "insert_rows", "rows": "7:7", "count": 1}));
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "delete_rows", "rows": "7:7"}));
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "insert_columns", "cols": "F:F"}));
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "delete_columns", "cols": "F:F"}));
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "merge", "range": "A8:C8"}));
+    run_ok(&mut s, "manage_rows_columns", json!({"action": "unmerge", "range": "A8:C8"}));
+
+    // 6. edit_range & find_replace
+    run_ok(&mut s, "edit_range", json!({"action": "copy", "range": "A1:E1"}));
+    run_ok(&mut s, "edit_range", json!({"action": "paste", "at": "A10"}));
+    run_ok(&mut s, "edit_range", json!({"action": "paste_special", "what": "values"}));
+    run_ok(&mut s, "edit_range", json!({"action": "range_fill", "range": "A11:B11", "input": "Tag"}));
+    run_ok(&mut s, "edit_range", json!({"action": "fill_down", "range": "A11:A12"}));
+    run_ok(&mut s, "edit_range", json!({"action": "fill_series", "range": "C11:C14", "type": "linear", "step": 1}));
+    run_ok(&mut s, "edit_range", json!({"action": "selection_stats"}));
+    run_ok(&mut s, "find_replace", json!({"action": "find", "what": "Laptop", "all": true}));
+    run_ok(&mut s, "find_replace", json!({"action": "replace", "what": "Tag", "with": "Done", "all": true}));
+    run_ok(&mut s, "find_replace", json!({"action": "go_to", "reference": "A1:E5"}));
+    run_ok(&mut s, "find_replace", json!({"action": "go_to_special", "kind": "formulas"}));
+    run_ok(&mut s, "edit_range", json!({"action": "clear_all", "range": "A10:E14"}));
+
+    // 7. create_table, manage_table, manage_slicer, sort_range, filter
+    run_ok(&mut s, "create_table", json!({"range": "A1:E5", "name": "SalesTbl"}));
+    run_ok(&mut s, "manage_table", json!({"action": "style", "table": "SalesTbl", "style": "TableStyleLight9"}));
+    run_ok(&mut s, "manage_table", json!({"action": "total_row", "table": "SalesTbl", "on": true}));
+    run_ok(&mut s, "manage_table", json!({"action": "total_function", "table": "SalesTbl", "column": "Total", "function": "sum"}));
+    run_ok(&mut s, "manage_table", json!({"action": "banded_rows", "table": "SalesTbl", "on": true}));
+    let sl = run_ok(&mut s, "manage_slicer", json!({"action": "insert", "table": "SalesTbl", "column": "Region", "at": "G2"}));
+    let sl_id = sl["slicer"].as_u64().or_else(|| sl["id"].as_u64()).unwrap_or(1);
+    run_ok(&mut s, "manage_slicer", json!({"action": "toggle", "slicer": sl_id, "value": "East"}));
+    run_ok(&mut s, "manage_slicer", json!({"action": "clear", "slicer": sl_id}));
+    run_ok(&mut s, "manage_slicer", json!({"action": "delete", "slicer": sl_id}));
+    run_ok(&mut s, "manage_table", json!({"action": "total_row", "table": "SalesTbl", "on": false}));
+    run_ok(&mut s, "sort_range", json!({"range": "A1:E5", "keys": [{"column": "E", "order": "desc"}], "header": true}));
+    run_ok(&mut s, "filter", json!({"range": "A1:E5", "column": "A", "values": ["East"]}));
+    run_ok(&mut s, "data_tools", json!({"action": "clear_filter"}));
+
+    // 8. insert_chart & manage_chart
+    let ch = run_ok(&mut s, "insert_chart", json!({"range": "A1:E5", "type": "column", "title": "Sales", "at": "G2"}));
+    let ch_id = ch["chart"].as_u64().unwrap();
+    run_ok(&mut s, "manage_chart", json!({"action": "set", "chart": ch_id, "title": "Updated Sales", "dataLabels": true}));
+    run_ok(&mut s, "manage_chart", json!({"action": "change_type", "chart": ch_id, "type": "bar"}));
+    run_ok(&mut s, "manage_chart", json!({"action": "change_colors", "chart": ch_id, "palette": "accent1"}));
+    run_ok(&mut s, "manage_chart", json!({"action": "add_element", "chart": ch_id, "element": "legend", "on": true, "position": "bottom"}));
+    run_ok(&mut s, "manage_chart", json!({"action": "quick_layout", "chart": ch_id, "layout": 2}));
+    run_ok(&mut s, "manage_chart", json!({"action": "recommendations", "range": "A1:E5"}));
+    run_ok(&mut s, "manage_chart", json!({"action": "delete", "chart": ch_id}));
+
+    // 9. manage_pivot (PivotTable + PivotChart)
+    let pv = run_ok(
+        &mut s,
+        "manage_pivot",
+        json!({"action": "create", "source": "Sheet1!A1:E5", "destination": "new", "rows": ["Region"], "values": [{"field": "Total", "func": "sum"}]}),
+    );
+    let pv_name = pv["name"].as_str().unwrap().to_string();
+    assert!(!run_ok(&mut s, "manage_pivot", json!({"action": "list"})).as_array().unwrap().is_empty());
+    run_ok(&mut s, "manage_pivot", json!({"action": "fields", "pivot": pv_name}));
+    run_ok(&mut s, "manage_pivot", json!({"action": "style", "pivot": pv_name, "style": "PivotStyleMedium9"}));
+    run_ok(&mut s, "manage_pivot", json!({"action": "grand_totals", "pivot": pv_name, "mode": "on"}));
+    run_ok(&mut s, "manage_pivot", json!({"action": "refresh", "pivot": pv_name}));
+    run_ok(&mut s, "manage_pivot", json!({"action": "pivot_chart", "pivot": pv_name, "type": "column", "at": "F2"}));
+    run_ok(&mut s, "manage_pivot", json!({"action": "delete", "pivot": pv_name}));
+
+    // Switch back to Sheet1 for remaining domain QA
+    run_ok(&mut s, "manage_sheets", json!({"action": "activate", "sheet": "Sheet1"}));
+
+    // 10. conditional_format & insert_sparkline
+    run_ok(
+        &mut s,
+        "conditional_format",
+        json!({"action": "add", "range": "E2:E5", "rule": {"type": "cellIs", "operator": "greaterThan", "value": 1000, "preset": "greenFill"}}),
+    );
+    run_ok(&mut s, "conditional_format", json!({"action": "add", "range": "C2:C5", "rule": {"type": "dataBar", "color": "#4A4AE8"}}));
+    run_ok(&mut s, "conditional_format", json!({"action": "clear", "range": "C2:C5"}));
+    run_ok(&mut s, "insert_sparkline", json!({"range": "C2:E2", "location": "F2", "type": "line", "markers": true}));
+
+    // 11. data_tools (validation, outline, text_to_columns, remove_duplicates, csv import)
+    run_ok(&mut s, "data_tools", json!({"action": "validation", "range": "C2:C5", "type": "whole", "operator": "greaterOrEqual", "formula1": "1"}));
+    let val_chk = run_ok(&mut s, "data_tools", json!({"action": "validate", "cell": "C2", "input": "5"}));
+    assert_eq!(val_chk["ok"], true);
+    run_ok(&mut s, "data_tools", json!({"action": "circle_invalid"}));
+    run_ok(&mut s, "data_tools", json!({"action": "group", "rows": "2:4"}));
+    run_ok(&mut s, "data_tools", json!({"action": "outline_settings", "summaryBelow": true}));
+    run_ok(&mut s, "data_tools", json!({"action": "ungroup", "rows": "2:4"}));
+    run_ok(&mut s, "data_tools", json!({"action": "from_text_csv", "text": "K,V\na,1\na,1\nb,2", "sheet": "CsvImport"}));
+    run_ok(&mut s, "data_tools", json!({"action": "remove_duplicates", "range": "A1:B4", "header": true}));
+    run_ok(&mut s, "data_tools", json!({"action": "queries_connections"}));
+    run_ok(&mut s, "manage_sheets", json!({"action": "activate", "sheet": "Sheet1"}));
+
+    // 12. manage_formulas (defined names, auditing, calculation)
+    run_ok(&mut s, "manage_formulas", json!({"action": "define_name", "name": "SalesTotals", "refersTo": "=Sheet1!$E$2:$E$5"}));
+    let names = run_ok(&mut s, "manage_formulas", json!({"action": "list_names"}));
+    assert!(names.to_string().contains("SalesTotals"));
+    run_ok(&mut s, "manage_formulas", json!({"action": "calculate_now"}));
+    run_ok(&mut s, "manage_formulas", json!({"action": "calculation_options", "mode": "automatic"}));
+    run_ok(&mut s, "manage_formulas", json!({"action": "trace_precedents", "cell": "E2"}));
+    run_ok(&mut s, "manage_formulas", json!({"action": "remove_arrows"}));
+    run_ok(&mut s, "manage_formulas", json!({"action": "error_checking"}));
+    run_ok(&mut s, "manage_formulas", json!({"action": "evaluate_steps", "cell": "E2"}));
+    run_ok(&mut s, "manage_formulas", json!({"action": "watch_window", "add": "Sheet1!E2"}));
+    run_ok(&mut s, "manage_formulas", json!({"action": "delete_name", "name": "SalesTotals"}));
+
+    // 13. analyze_data (Goal Seek, Scenarios, Solver LP, Analysis ToolPak)
+    run_ok(&mut s, "manage_sheets", json!({"action": "add", "name": "Analysis"}));
+    run_ok(&mut s, "set_cell", json!({"cell": "A1", "input": "2"}));
+    run_ok(&mut s, "set_cell", json!({"cell": "A2", "input": "=A1*5+10"}));
+    let gs = run_ok(&mut s, "analyze_data", json!({"action": "goal_seek", "set": "A2", "to": 35, "changing": "A1"}));
+    assert_eq!(gs["converged"], true, "goal_seek failed: {gs}");
+    assert!((run_ok(&mut s, "get_cell", json!({"cell": "A1"}))["value"].as_f64().unwrap() - 5.0).abs() < 1e-2);
+
+    run_ok(&mut s, "analyze_data", json!({"action": "scenario_add", "name": "Base", "changing": "A1", "values": [5]}));
+    run_ok(&mut s, "analyze_data", json!({"action": "scenario_add", "name": "High", "changing": "A1", "values": [10]}));
+    run_ok(&mut s, "analyze_data", json!({"action": "scenario_list"}));
+    run_ok(&mut s, "analyze_data", json!({"action": "scenario_show", "name": "High"}));
+    run_ok(&mut s, "analyze_data", json!({"action": "scenario_delete", "name": "High"}));
+
+    // Solver LP: maximize 3*B1 + 2*B2 subject to B1 + B2 <= 10, B1 <= 6
+    run_ok(&mut s, "write_range", json!({"range": "B1", "values": [[0], [0], ["=3*B1+2*B2"], ["=B1+B2"]]}));
+    let sol = run_ok(
+        &mut s,
+        "analyze_data",
+        json!({
+            "action": "solver",
+            "objective": "B3",
+            "goal": "max",
+            "variables": "B1:B2",
+            "constraints": ["B4 <= 10", "B1 <= 6"],
+            "method": "simplex"
+        }),
+    );
+    assert_eq!(sol["status"], "optimal", "solver failed: {sol}");
+    assert!((sol["objective"].as_f64().unwrap() - 26.0).abs() < 1e-4, "{sol}");
+    run_ok(&mut s, "analyze_data", json!({"action": "solver_reset"}));
+
+    // Analysis ToolPak descriptive statistics
+    run_ok(&mut s, "write_range", json!({"range": "D1", "values": [["Val"], [10], [20], [30], [40], [50]]}));
+    run_ok(
+        &mut s,
+        "analyze_data",
+        json!({"action": "analysis_toolpak", "tool": "descriptive", "range": "D1:D6", "output": "F1", "params": {"labels": true}}),
+    );
+
+    // 14. manage_review (comments, notes, protection, stats, accessibility, spelling)
+    run_ok(&mut s, "manage_review", json!({"action": "new_comment", "cell": "A1", "text": "Check assumption", "author": "QA"}));
+    run_ok(&mut s, "manage_review", json!({"action": "reply_comment", "cell": "A1", "text": "Confirmed", "author": "QA"}));
+    run_ok(&mut s, "manage_review", json!({"action": "resolve_comment", "cell": "A1", "resolved": true}));
+    run_ok(&mut s, "manage_review", json!({"action": "delete_comment", "cell": "A1"}));
+    run_ok(&mut s, "manage_review", json!({"action": "new_note", "cell": "A2", "text": "Legacy note"}));
+    run_ok(&mut s, "manage_review", json!({"action": "protect_sheet", "password": "pw"}));
+    run_ok(&mut s, "manage_review", json!({"action": "unprotect_sheet", "password": "pw"}));
+    run_ok(&mut s, "manage_review", json!({"action": "workbook_statistics"}));
+    run_ok(&mut s, "manage_review", json!({"action": "check_accessibility"}));
+    run_ok(&mut s, "manage_review", json!({"action": "add_to_dictionary", "word": "GridCraft"}));
+    let sp = call(&mut s, "manage_review", json!({"action": "spelling"}));
+    assert!(sp["isError"] == false || text_of(&sp).contains("No dictionary is available"), "unexpected spelling result: {sp}");
+
+    // 15. insert_object (shapes, textbox, hyperlink, symbol, equation, WordArt, checkbox, controls, ink)
+    let sh_obj = run_ok(&mut s, "insert_object", json!({"action": "shape", "kind": "rectangle", "at": "H2", "text": "Box"}));
+    let sh_id = sh_obj["id"].as_u64().or_else(|| sh_obj["shape"].as_u64()).unwrap_or(1);
+    run_ok(&mut s, "insert_object", json!({"action": "move", "kind": "shape", "id": sh_id, "at": "I2"}));
+    run_ok(&mut s, "insert_object", json!({"action": "delete", "kind": "shape", "id": sh_id}));
+    run_ok(&mut s, "insert_object", json!({"action": "text_box", "at": "H6", "text": "Callout"}));
+    run_ok(&mut s, "insert_object", json!({"action": "hyperlink", "cell": "A5", "target": "https://example.com", "text": "Docs"}));
+    run_ok(&mut s, "insert_object", json!({"action": "symbol", "char": "€"}));
+    run_ok(&mut s, "insert_object", json!({"action": "equation", "latex": "E = mc^2", "at": "H10"}));
+    run_ok(&mut s, "insert_object", json!({"action": "word_art", "text": "Q4 Report", "at": "H14", "style": "Classic"}));
+    run_ok(&mut s, "insert_object", json!({"action": "checkbox", "range": "A6:A6"}));
+    run_ok(&mut s, "insert_object", json!({"action": "toggle_checkbox", "cell": "A6"}));
+    let btn = run_ok(&mut s, "insert_object", json!({"action": "slider", "at": "H18", "link": "$A$7", "min": 0, "max": 100, "value": 42}));
+    let ctrl_id = btn["control"].as_u64().unwrap();
+    run_ok(&mut s, "insert_object", json!({"action": "control_set_value", "id": ctrl_id, "value": 55}));
+    run_ok(&mut s, "insert_object", json!({"action": "control_list"}));
+    run_ok(&mut s, "insert_object", json!({"action": "ink_stroke", "points": [[10.0, 10.0], [50.0, 40.0]]}));
+    run_ok(&mut s, "insert_object", json!({"action": "selection_pane"}));
+
+    // 16. configure_view (freeze, zoom, gridlines, page views, custom views)
+    run_ok(&mut s, "configure_view", json!({"action": "freeze_panes", "cell": "B2"}));
+    run_ok(&mut s, "configure_view", json!({"action": "unfreeze_panes"}));
+    run_ok(&mut s, "configure_view", json!({"action": "zoom", "percent": 120}));
+    run_ok(&mut s, "configure_view", json!({"action": "zoom_100"}));
+    run_ok(&mut s, "configure_view", json!({"action": "gridlines", "on": true}));
+    run_ok(&mut s, "configure_view", json!({"action": "headings", "on": true}));
+    run_ok(&mut s, "configure_view", json!({"action": "page_layout"}));
+    run_ok(&mut s, "configure_view", json!({"action": "normal"}));
+    run_ok(&mut s, "configure_view", json!({"action": "custom_views", "save": "DefaultView"}));
+
+    // 17. page_layout (page setup, theme, print preview, PDF/CSV/HTML export, properties)
+    run_ok(&mut s, "page_layout", json!({"action": "orientation", "orientation": "landscape"}));
+    run_ok(&mut s, "page_layout", json!({"action": "margins", "preset": "narrow"}));
+    run_ok(&mut s, "page_layout", json!({"action": "size", "paper": "A4"}));
+    run_ok(&mut s, "page_layout", json!({"action": "print_area", "range": "A1:F10"}));
+    run_ok(&mut s, "page_layout", json!({"action": "header_footer", "header": "&CQuarterly Report"}));
+    run_ok(&mut s, "page_layout", json!({"action": "theme", "name": "Ocean"}));
+    run_ok(&mut s, "page_layout", json!({"action": "print_preview"}));
+    run_ok(&mut s, "page_layout", json!({"action": "properties", "title": "QA Workbook", "author": "GridCraft QA"}));
+    let pdf_path = tmp("qa_all_tools.pdf").to_string_lossy().to_string();
+    let csv_path = tmp("qa_all_tools.csv").to_string_lossy().to_string();
+    let html_path = tmp("qa_all_tools.html").to_string_lossy().to_string();
+    run_ok(&mut s, "page_layout", json!({"action": "export_pdf", "path": pdf_path}));
+    run_ok(&mut s, "page_layout", json!({"action": "export_csv", "path": csv_path}));
+    run_ok(&mut s, "page_layout", json!({"action": "export_html", "path": html_path}));
+    run_ok(&mut s, "page_layout", json!({"action": "save_bytes", "format": "csv"}));
+    let _ = std::fs::remove_file(&pdf_path);
+    let _ = std::fs::remove_file(&csv_path);
+    let _ = std::fs::remove_file(&html_path);
+
+    // 18. run_automation (Python cell, scripts, macros, undo history)
+    run_ok(&mut s, "run_automation", json!({"action": "python_set", "cell": "C10", "code": "1 + 1"}));
+    run_ok(&mut s, "run_automation", json!({"action": "python_output", "cell": "C10", "mode": "value"}));
+    run_ok(
+        &mut s,
+        "run_automation",
+        json!({"action": "script_new", "name": "BoldA1", "commands": [{"command": "home.bold", "params": {"range": "A1", "on": true}}]}),
+    );
+    run_ok(&mut s, "run_automation", json!({"action": "script_list"}));
+    run_ok(&mut s, "run_automation", json!({"action": "script_run", "name": "BoldA1"}));
+    run_ok(&mut s, "run_automation", json!({"action": "script_delete", "name": "BoldA1"}));
+    run_ok(&mut s, "run_automation", json!({"action": "macro_list"}));
+    run_ok(&mut s, "run_automation", json!({"action": "history_list"}));
+
+    // 19. File save/open/new, undo/redo, inspect, ui_control, screenshot
+    let wb_path = tmp("qa_full_mcp.xlsx").to_string_lossy().to_string();
+    run_ok(&mut s, "save_workbook", json!({"path": wb_path}));
+    run_ok(&mut s, "undo", json!({"steps": 1}));
+    run_ok(&mut s, "redo", json!({"steps": 1}));
+    assert!(!run_ok(&mut s, "inspect_workbook", json!({}))["sheets"].as_array().unwrap().is_empty());
+    run_ok(&mut s, "new_workbook", json!({}));
+    run_ok(&mut s, "open_workbook", json!({"path": wb_path}));
+    let _ = std::fs::remove_file(&wb_path);
+
+    // ui_control: engine.journal works in headless; UI-only methods report NO_UI cleanly.
+    run_ok(&mut s, "ui_control", json!({"method": "engine.journal"}));
+    assert!(fails(&mut s, "ui_control", json!({"method": "ui.inspect"})).contains("no UI in headless mode"));
+    tested.insert("screenshot".into());
+    assert!(fails(&mut s, "screenshot", json!({"path": "/tmp/qa.png"})).contains("no UI in headless mode"));
+
+    // Prove 100% of all 43 MCP tools were tested!
+    let untested: Vec<&String> = all_tools.difference(&tested).collect();
+    assert!(untested.is_empty(), "untested MCP tools remaining: {untested:?}");
+}

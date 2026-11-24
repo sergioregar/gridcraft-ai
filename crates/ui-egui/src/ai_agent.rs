@@ -7325,6 +7325,27 @@ fn humanize_tool_start(name: &str, args: &Value) -> String {
             let cmd = args.get("command").and_then(Value::as_str).unwrap_or("command");
             format!("Running command {cmd}…")
         }
+        "manage_sheets"
+        | "manage_rows_columns"
+        | "edit_range"
+        | "find_replace"
+        | "manage_table"
+        | "manage_chart"
+        | "manage_pivot"
+        | "manage_slicer"
+        | "conditional_format"
+        | "data_tools"
+        | "manage_formulas"
+        | "analyze_data"
+        | "manage_review"
+        | "insert_object"
+        | "configure_view"
+        | "page_layout"
+        | "run_automation" => {
+            let act = args.get("action").and_then(Value::as_str).unwrap_or("");
+            if act.is_empty() { format!("Running {name}…") } else { format!("Running {name} ({act})…") }
+        }
+        "insert_sparkline" => "Inserting sparkline…".into(),
         _ => format!("Running {name}…"),
     }
 }
@@ -7441,6 +7462,27 @@ fn humanize_tool_done(name: &str, args: &Value, result: &Value) -> String {
             let cmd = args.get("command").and_then(Value::as_str).unwrap_or("command");
             format!("Command {cmd} finished")
         }
+        "manage_sheets"
+        | "manage_rows_columns"
+        | "edit_range"
+        | "find_replace"
+        | "manage_table"
+        | "manage_chart"
+        | "manage_pivot"
+        | "manage_slicer"
+        | "conditional_format"
+        | "data_tools"
+        | "manage_formulas"
+        | "analyze_data"
+        | "manage_review"
+        | "insert_object"
+        | "configure_view"
+        | "page_layout"
+        | "run_automation" => {
+            let act = args.get("action").and_then(Value::as_str).unwrap_or("");
+            if act.is_empty() { format!("{name} finished") } else { format!("{name} ({act}) finished") }
+        }
+        "insert_sparkline" => "Sparkline inserted".into(),
         _ => format!("{name} finished"),
     }
 }
@@ -8170,6 +8212,10 @@ fn execute_mcp_tool(
                 batch.push(json!({"command": "home.underline", "params": {"range": r, "on": v}}));
                 applied.push("underline");
             }
+            if let Some(v) = a.get("strikethrough").and_then(Value::as_bool) {
+                batch.push(json!({"command": "home.strikethrough", "params": {"range": r, "on": v}}));
+                applied.push("strikethrough");
+            }
             if let Some(v) = a.get("fontName").and_then(Value::as_str) {
                 batch.push(json!({"command": "home.fontName", "params": {"range": r, "name": v}}));
                 applied.push("fontName");
@@ -8200,9 +8246,38 @@ fn execute_mcp_tool(
                 batch.push(json!({"command": id, "params": {"range": r}}));
                 applied.push("horizontalAlign");
             }
+            if let Some(v) = a.get("verticalAlign").and_then(Value::as_str) {
+                let id = match v {
+                    "top" => "home.alignTop",
+                    "bottom" => "home.alignBottom",
+                    _ => "home.alignMiddle",
+                };
+                batch.push(json!({"command": id, "params": {"range": r}}));
+                applied.push("verticalAlign");
+            }
             if let Some(v) = a.get("wrapText").and_then(Value::as_bool) {
                 batch.push(json!({"command": "home.wrapText", "params": {"range": r, "on": v}}));
                 applied.push("wrapText");
+            }
+            if let Some(v) = a.get("shrinkToFit").and_then(Value::as_bool) {
+                batch.push(json!({"command": "home.shrinkToFit", "params": {"range": r, "on": v}}));
+                applied.push("shrinkToFit");
+            }
+            if let Some(v) = a.get("indent").and_then(Value::as_u64) {
+                batch.push(json!({"command": "home.formatCells", "params": {"range": r, "style": {"align": {"indent": v.min(15)}}}}));
+                applied.push("indent");
+            }
+            if let Some(v) = a.get("orientation").filter(|v| !v.is_null()) {
+                batch.push(json!({"command": "home.orientation", "params": {"range": r, "angle": v}}));
+                applied.push("orientation");
+            }
+            if let Some(v) = a.get("cellStyle").and_then(Value::as_str) {
+                batch.push(json!({"command": "home.cellStyle", "params": {"range": r, "name": v}}));
+                applied.push("cellStyle");
+            }
+            if let Some(v) = a.get("lockCell").and_then(Value::as_bool) {
+                batch.push(json!({"command": "home.lockCell", "params": {"range": r, "on": v}}));
+                applied.push("lockCell");
             }
             if let Some(b_val) = a.get("borders") {
                 if let Some(preset) = b_val.as_str() {
@@ -8416,6 +8491,31 @@ fn execute_mcp_tool(
         }
         "create_report" => create_report_tool(control_tx, ctx, a),
         "layout_sheet" => layout_sheet_tool(control_tx, ctx, a),
+        "manage_sheets"
+        | "manage_rows_columns"
+        | "edit_range"
+        | "find_replace"
+        | "manage_table"
+        | "manage_chart"
+        | "manage_pivot"
+        | "manage_slicer"
+        | "conditional_format"
+        | "insert_sparkline"
+        | "data_tools"
+        | "manage_formulas"
+        | "analyze_data"
+        | "manage_review"
+        | "insert_object"
+        | "configure_view"
+        | "page_layout"
+        | "run_automation" => {
+            let (cmd_id, params) = gridcraft_engine::resolve_domain_action(name, a)?;
+            let res = exec(cmd_id, params).map_err(|e| format!("{name} ({cmd_id}) failed: {e}"))?;
+            if matches!(cmd_id, "edit.paste" | "edit.pasteSpecial" | "home.insertCopiedCells" | "range.fill") {
+                let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({}));
+            }
+            Ok(json!({"command": cmd_id, "result": res}))
+        }
         "ui_control" => {
             if !turn_ctx.allow_ui_tools {
                 return Err(
@@ -9962,7 +10062,9 @@ CRITICAL RULES:\n\
 - insert_chart: {type:\"column\"|\"bar\"|\"line\"|\"pie\"|\"doughnut\"|\"area\"|\"scatter\", title:\"...\"}\n\
 - format_range: {range?:\"<header|totals|A1:Z9>\", bold?, fillColor?, fontColor?, numberFormat?, horizontalAlign?, borders?}\n\
 - copy_table: {source_sheet, tables:[2] or table:\"<index/title/metadata>\", target_cell?:\"A1\"} (use HIDDEN TABLE METADATA to resolve references like 'tabel gabungan', 'tabel biru', 'tabel buah')\n\
-- clear_range: {table?:2, range?, all?:true} | execute_command: {command:\"<id>\", params:{...}} | execute_commands: {commands:[...]}\n\n",
+- manage_sheets: {action:\"add\"|\"delete\"|\"rename\"|\"activate\"|\"move\"|\"copy\"|\"hide\"|\"unhide\"|\"tab_color\", name?, sheet?, to?, color?}\n\
+- Domain tools (manage_rows_columns, edit_range, find_replace, manage_table/chart/pivot/slicer/formulas/review, conditional_format, data_tools, analyze_data, insert_object, configure_view, page_layout, run_automation): pass {action:\"...\", ...}\n\
+- clear_range: {table?:2, range?, all?:true} | execute_command: {command:\"<id or alias>\", params:{...}} | execute_commands: {commands:[...]}\n\n",
     );
 
     if full_tool_access && include_command_catalog && !catalog.is_empty() {
@@ -11913,5 +12015,152 @@ mod tests {
             resolve_table_selector(&doc.wb, sh1, &app.ai_agent.table_provenance, &json!("tabel buah warna hijau sebelah kiri"))
         };
         assert_eq!(resolved_fruit.map(|t| t.range.a1()), Some("A3:E6".into()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn qa_every_builtin_ai_agent_tool_works_end_to_end() {
+        use std::collections::BTreeSet;
+
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+
+        let expected_tools: BTreeSet<String> = crate::ai_tools::tool_names(true, true).into_iter().map(str::to_string).collect();
+        assert_eq!(expected_tools.len(), 43, "expected 43 built-in AI tools: {expected_tools:?}");
+
+        let res = run_tool_against_app(&mut app, move |tx, ctx| {
+            let mut turn_ctx = TurnContext::new("Full QA sweep of all 43 GridCraft AI tools", true, true);
+            let mut tested: BTreeSet<String> = BTreeSet::new();
+
+            let mut call = |name: &str, args: Value| -> Result<Value, String> {
+                tested.insert(name.to_string());
+                execute_mcp_tool(&tx, &ctx, name, &args, &mut turn_ctx).map_err(|e| format!("tool `{name}` failed: {e}"))
+            };
+
+            // 1. Discovery, functions, and command aliases (including `sheet.add` from user screenshot!)
+            call("inspect_workbook", json!({}))?;
+            call("list_commands", json!({"search": "sheet"}))?;
+            let desc = call("describe_command", json!({"command": "sheet.add"}))?;
+            if desc.get("id").and_then(Value::as_str) != Some("home.insertSheet") {
+                return Err(format!("expected sheet.add -> home.insertSheet, got {desc}"));
+            }
+            call("list_functions", json!({"search": "XLOOKUP"}))?;
+
+            // 2. execute_command with intuitive alias `sheet.add` + execute_commands batch
+            call("execute_command", json!({"command": "sheet.add", "params": {"name": "ReportSheet"}}))?;
+            let batch = call(
+                "execute_commands",
+                json!({
+                    "commands": [
+                        {"command": "sheet.activate", "params": {"sheet": "Sheet1"}},
+                        {"command": "cell.set", "params": {"cell": "A1", "input": "Init"}}
+                    ],
+                    "stopOnError": true
+                }),
+            )?;
+            if batch.get("failed").and_then(Value::as_u64) != Some(0) {
+                return Err(format!("execute_commands had failures: {batch}"));
+            }
+
+            // 3. create_report & layout_sheet
+            call("manage_sheets", json!({"action": "activate", "sheet": "ReportSheet"}))?;
+            call(
+                "create_report",
+                json!({
+                    "title": "QA Sales Report",
+                    "headers": ["Region", "Product", "Qty", "Price", "Total"],
+                    "rows": [
+                        ["East", "Laptop", 2, 1500, "=C{row}*D{row}"],
+                        ["West", "Mouse", 10, 40, "=C{row}*D{row}"],
+                        ["East", "Monitor", 4, 300, "=C{row}*D{row}"],
+                        ["TOTAL", "", "=SUM(C2:C4)", "", "=SUM(E2:E4)"]
+                    ]
+                }),
+            )?;
+            call("layout_sheet", json!({}))?;
+
+            // 4. Read, write, set/get cell, evaluate_formula, select, format_range, copy_table
+            call("read_range", json!({"range": "A3:E7"}))?;
+            call("manage_sheets", json!({"action": "add", "name": "CopyDest"}))?;
+            call("copy_table", json!({"source_sheet": "ReportSheet", "table": 1}))?;
+            call("manage_sheets", json!({"action": "activate", "sheet": "Sheet1"}))?;
+            call(
+                "write_range",
+                json!({
+                    "range": "A1",
+                    "values": [
+                        ["Region", "Item", "Qty", "Price", "Total"],
+                        ["North", "Keyboard", 5, 120, "=C2*D2"],
+                        ["South", "Headset", 8, 90, "=C3*D3"],
+                        ["North", "Webcam", 6, 80, "=C4*D4"]
+                    ]
+                }),
+            )?;
+            call("set_cell", json!({"cell": "A5", "input": "TOTAL"}))?;
+            call("set_cell", json!({"cell": "E5", "input": "=SUM(E2:E4)"}))?;
+            call("get_cell", json!({"cell": "E5"}))?;
+            call("evaluate_formula", json!({"formula": "=SUM(E2:E4)"}))?;
+            call("select", json!({"range": "A1:E4"}))?;
+            call(
+                "format_range",
+                json!({
+                    "range": "A1:E1",
+                    "bold": true,
+                    "strikethrough": false,
+                    "verticalAlign": "middle",
+                    "fillColor": "#1D6F42",
+                    "fontColor": "#FFFFFF"
+                }),
+            )?;
+
+            // 5. Table, slicer, sort, filter, chart, delete_chart
+            call("create_table", json!({"range": "A1:E4", "name": "QaTbl"}))?;
+            call("manage_table", json!({"action": "total_row", "table": "QaTbl", "on": true}))?;
+            let sl = call("manage_slicer", json!({"action": "insert", "table": "QaTbl", "column": "Region", "at": "G2"}))?;
+            let sl_id = sl.get("result").and_then(|r| r.get("slicer").or_else(|| r.get("id"))).and_then(Value::as_u64).unwrap_or(1);
+            call("manage_slicer", json!({"action": "delete", "slicer": sl_id}))?;
+            call("manage_table", json!({"action": "total_row", "table": "QaTbl", "on": false}))?;
+            call("sort_range", json!({"range": "A1:E4", "column": "Total", "order": "desc"}))?;
+            call("filter_range", json!({"range": "A1:E4", "column": "Region", "values": ["North"]}))?;
+            call("filter_range", json!({"clear": true}))?;
+            let ch = call("insert_chart", json!({"range": "A1:E4", "type": "column", "title": "QA Chart", "at": "G2"}))?;
+            let ch_id = ch.get("chart").and_then(Value::as_u64).unwrap_or(1);
+            call("manage_chart", json!({"action": "set", "chart": ch_id, "title": "QA Chart Updated"}))?;
+            call("delete_chart", json!({"chart": ch_id}))?;
+
+            // 6. All remaining domain tools
+            call("manage_rows_columns", json!({"action": "autofit_columns", "cols": "A:E"}))?;
+            call("edit_range", json!({"action": "selection_stats"}))?;
+            call("find_replace", json!({"action": "find", "what": "Keyboard", "all": true}))?;
+            call("manage_pivot", json!({"action": "list"}))?;
+            call("conditional_format", json!({"action": "add", "range": "E2:E4", "rule": {"type": "dataBar", "color": "#4A4AE8"}}))?;
+            call("insert_sparkline", json!({"range": "C2:E2", "location": "F2", "type": "line"}))?;
+            call("data_tools", json!({"action": "outline_settings", "summaryBelow": true}))?;
+            call("manage_formulas", json!({"action": "define_name", "name": "QaRange", "refersTo": "=Sheet1!$E$2:$E$4"}))?;
+            call("analyze_data", json!({"action": "scenario_list"}))?;
+            call("manage_review", json!({"action": "new_comment", "cell": "A1", "text": "QA verified"}))?;
+            call("insert_object", json!({"action": "equation", "latex": "a^2 + b^2 = c^2", "at": "H2"}))?;
+            call("insert_object", json!({"action": "word_art", "text": "GridCraft QA", "at": "H6"}))?;
+            call("configure_view", json!({"action": "zoom", "percent": 110}))?;
+            call("page_layout", json!({"action": "orientation", "orientation": "landscape"}))?;
+            call("run_automation", json!({"action": "history_list"}))?;
+
+            // 7. undo, redo, clear_range, and real desktop ui_control!
+            call("undo", json!({"steps": 1}))?;
+            call("redo", json!({"steps": 1}))?;
+            call("ui_control", json!({"method": "ui.inspect"}))?;
+            call("ui_control", json!({"method": "ui.ribbon", "params": {"tab": "Data"}}))?;
+            call("clear_range", json!({"range": "H2:H2"}))?;
+
+            let missing: Vec<String> = expected_tools.difference(&tested).cloned().collect();
+            if !missing.is_empty() {
+                return Err(format!("untested built-in AI tools: {missing:?}"));
+            }
+            Ok(json!({"testedCount": tested.len()}))
+        });
+
+        assert!(res.is_ok(), "Built-in AI tool QA failed: {res:?}");
+        assert_eq!(res.unwrap()["testedCount"], json!(43));
     }
 }
