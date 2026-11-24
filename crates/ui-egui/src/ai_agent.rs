@@ -588,6 +588,13 @@ pub struct AiAgentState {
     error_logs_loaded: bool,
     /// When true, displays the dedicated AI Agent Error Log viewer inside the pane.
     pub show_error_log: bool,
+    /// Number of newly recorded errors not yet viewed in `LogError` (drives the red notification ping).
+    pub unread_error_count: usize,
+    /// Preliminary error log index for the active prompt turn so retries/LLM diagnostics merge cleanly.
+    active_turn_error_idx: Option<usize>,
+    active_turn_error_persisted: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    error_log_path_override: Option<std::path::PathBuf>,
     /// Metadata of the currently active/last submitted prompt so backend errors also log cleanly.
     last_user_prompt: String,
     last_prompt_sheet: String,
@@ -695,6 +702,11 @@ impl Default for AiAgentState {
             error_logs: Vec::new(),
             error_logs_loaded: false,
             show_error_log: false,
+            unread_error_count: 0,
+            active_turn_error_idx: None,
+            active_turn_error_persisted: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            error_log_path_override: None,
             last_user_prompt: String::new(),
             last_prompt_sheet: String::new(),
             last_prompt_backend: String::new(),
@@ -1024,6 +1036,8 @@ impl AiAgentState {
         #[cfg(not(target_arch = "wasm32"))]
         self.table_blueprints.clear();
         self.error_notification = None;
+        self.active_turn_error_idx = None;
+        self.active_turn_error_persisted = false;
         self.reset_agy_session();
     }
 
@@ -1098,6 +1112,11 @@ impl AiAgentState {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn error_log_file_path(&self) -> std::path::PathBuf {
+        self.error_log_path_override.clone().unwrap_or_else(ai_error_log_path)
+    }
+
     /// Load persisted AI Agent error logs from `ai_agent_error_log.txt` once per session.
     pub fn ensure_error_logs_loaded(&mut self) {
         if self.error_logs_loaded {
@@ -1106,24 +1125,74 @@ impl AiAgentState {
         self.error_logs_loaded = true;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let loaded = load_error_logs_from_file(&ai_error_log_path());
+            let loaded = load_error_logs_from_file(&self.error_log_file_path());
             if !loaded.is_empty() {
                 self.error_logs = loaded;
             }
         }
     }
 
-    /// Append a failed prompt entry to memory and persist it to `ai_agent_error_log.txt`.
+    /// Append a failed prompt entry to memory, persist it to `ai_agent_error_log.txt`, and trigger
+    /// the unread red notification ping on `LogError` when the viewer is closed.
     pub fn record_error_log(&mut self, entry: AiErrorLogEntry) {
         self.ensure_error_logs_loaded();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = append_error_log_to_file(&ai_error_log_path(), &entry);
+            let _ = append_error_log_to_file(&self.error_log_file_path(), &entry);
         }
         self.error_logs.push(entry);
         if self.error_logs.len() > 200 {
             let excess = self.error_logs.len() - 200;
             self.error_logs.drain(..excess);
+            self.active_turn_error_idx = self.active_turn_error_idx.and_then(|idx| idx.checked_sub(excess));
+        }
+        if !self.show_error_log {
+            self.unread_error_count = self.unread_error_count.saturating_add(1);
+        }
+    }
+
+    /// Record a failing tool call from the active turn straight into `LogError` (keeping the chat
+    /// transcript clean) and light up the red notification ping immediately.
+    fn record_turn_tool_error(&mut self, tool_name: &str, raw_summary: &str) {
+        self.ensure_error_logs_loaded();
+        let cleaned = raw_summary.trim().strip_prefix("Failed:").map(str::trim).unwrap_or(raw_summary.trim());
+        let step = if cleaned.is_empty() {
+            format!("{tool_name}: tool execution failed")
+        } else if cleaned.to_ascii_lowercase().starts_with(&format!("{}:", tool_name.to_ascii_lowercase())) {
+            cleaned.to_string()
+        } else {
+            format!("{tool_name}: {cleaned}")
+        };
+
+        if let Some(idx) = self.active_turn_error_idx
+            && let Some(existing) = self.error_logs.get_mut(idx)
+        {
+            if !existing.failed_steps.iter().any(|s| s == &step) {
+                existing.failed_steps.push(step);
+            }
+            if !self.show_error_log && self.unread_error_count == 0 {
+                self.unread_error_count = 1;
+            }
+            return;
+        }
+
+        let entry = AiErrorLogEntry {
+            timestamp: current_local_timestamp(),
+            sheet: if self.last_prompt_sheet.is_empty() { "Sheet1".into() } else { self.last_prompt_sheet.clone() },
+            backend: self.last_prompt_backend.clone(),
+            prompt: if self.last_user_prompt.is_empty() { "(AI tool call)".into() } else { self.last_user_prompt.clone() },
+            failed_steps: vec![step],
+            reason: "A tool step failed during execution (the AI agent may recover on retry).".into(),
+        };
+        self.error_logs.push(entry);
+        if self.error_logs.len() > 200 {
+            let excess = self.error_logs.len() - 200;
+            self.error_logs.drain(..excess);
+        }
+        self.active_turn_error_idx = self.error_logs.len().checked_sub(1);
+        self.active_turn_error_persisted = false;
+        if !self.show_error_log {
+            self.unread_error_count = self.unread_error_count.saturating_add(1);
         }
     }
 
@@ -1131,9 +1200,12 @@ impl AiAgentState {
     pub fn clear_error_logs(&mut self) {
         self.error_logs.clear();
         self.error_logs_loaded = true;
+        self.unread_error_count = 0;
+        self.active_turn_error_idx = None;
+        self.active_turn_error_persisted = false;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = clear_error_log_file(&ai_error_log_path());
+            let _ = clear_error_log_file(&self.error_log_file_path());
         }
     }
 
@@ -1328,15 +1400,21 @@ impl AiAgentState {
                 }
                 WorkerEvent::ToolDone { name, summary, is_error } => {
                     if is_error {
-                        self.notify_error(summary.clone());
-                    }
-                    if let Some(ChatEntry::ToolCall { name: n, summary: s, is_error: err }) = self.messages.last_mut()
+                        // Keep chat clean: remove the pending running-tool indicator and route the
+                        // error exclusively to `LogError` with the red unread notification ping.
+                        if let Some(pos) = self.messages.iter().rposition(|entry| {
+                            matches!(entry, ChatEntry::ToolCall { name: n, is_error: false, .. } if *n == name)
+                        }) {
+                            self.messages.remove(pos);
+                        }
+                        self.record_turn_tool_error(&name, &summary);
+                    } else if let Some(ChatEntry::ToolCall { name: n, summary: s, is_error: err }) = self.messages.last_mut()
                         && *n == name
                     {
                         *s = summary;
-                        *err = is_error;
+                        *err = false;
                     } else {
-                        self.messages.push(ChatEntry::ToolCall { name, summary, is_error });
+                        self.messages.push(ChatEntry::ToolCall { name, summary, is_error: false });
                     }
                 }
                 WorkerEvent::AssistantReply(text) => {
@@ -1345,8 +1423,30 @@ impl AiAgentState {
                         self.messages.push(ChatEntry::Assistant(clean));
                     }
                 }
-                WorkerEvent::TaskErrorLogged(entry) => {
-                    self.record_error_log(entry);
+                WorkerEvent::TaskErrorLogged(mut entry) => {
+                    if let Some(idx) = self.active_turn_error_idx
+                        && let Some(prev) = self.error_logs.get(idx)
+                    {
+                        let mut merged_steps = prev.failed_steps.clone();
+                        for step in entry.failed_steps {
+                            if !merged_steps.iter().any(|s| s == &step) {
+                                merged_steps.push(step);
+                            }
+                        }
+                        entry.failed_steps = merged_steps;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let _ = append_error_log_to_file(&self.error_log_file_path(), &entry);
+                        }
+                        self.error_logs[idx] = entry;
+                        self.active_turn_error_persisted = true;
+                        if !self.show_error_log && self.unread_error_count == 0 {
+                            self.unread_error_count = 1;
+                        }
+                    } else {
+                        self.record_error_log(entry);
+                        self.active_turn_error_persisted = true;
+                    }
                 }
                 WorkerEvent::Error(e) => {
                     self.running = false;
@@ -1417,6 +1517,18 @@ impl AiAgentState {
                 }
                 WorkerEvent::Finished => {
                     self.running = false;
+                    if let Some(idx) = self.active_turn_error_idx.take()
+                        && !self.active_turn_error_persisted
+                        && let Some(entry) = self.error_logs.get_mut(idx)
+                    {
+                        entry.reason = "A tool step failed during execution; the AI agent recovered on retry.".into();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let entry_clone = entry.clone();
+                            let _ = append_error_log_to_file(&self.error_log_file_path(), &entry_clone);
+                        }
+                    }
+                    self.active_turn_error_persisted = false;
                 }
             }
         }
@@ -1526,6 +1638,8 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
                         }
                         if ui.small_button("LogError").on_hover_text("Open AI Agent Error Log").clicked() {
                             app.ai_agent.show_error_log = true;
+                            app.ai_agent.unread_error_count = 0;
+                            dismiss = true;
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add(egui::Label::new(RichText::new(err_msg).font(theme::ui_font(11.5)).color(t.text)).wrap());
@@ -1544,20 +1658,38 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
 
 fn show_log_error_button(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
     let count = app.ai_agent.error_logs.len();
+    let unread = app.ai_agent.unread_error_count;
     let label = if count > 0 { format!("LogError ({count})") } else { "LogError".to_string() };
     let rich = if app.ai_agent.show_error_log {
         RichText::new(label).color(t.accent).strong()
-    } else if count > 0 {
+    } else if unread > 0 {
         RichText::new(label).color(t.danger).strong()
+    } else if count > 0 {
+        RichText::new(label).color(t.text)
     } else {
         RichText::new(label).color(t.text_dim)
     };
-    let resp = ui
-        .add(egui::Button::new(rich).small())
-        .on_hover_text("View AI Agent error log and LLM failure reasons (saved in ai_agent_error_log.txt)")
-        .accessible_name("LogError");
+    let hover = if unread > 0 {
+        format!("{unread} new AI error(s) logged — click to open LogError (saved in ai_agent_error_log.txt)")
+    } else {
+        "View AI Agent error log and LLM failure reasons (saved in ai_agent_error_log.txt)".to_string()
+    };
+    let acc_name = if unread > 0 {
+        format!("LogError, {unread} unread error{}", if unread == 1 { "" } else { "s" })
+    } else {
+        "LogError".to_string()
+    };
+    let resp = ui.add(egui::Button::new(rich).small()).on_hover_text(hover).accessible_name(acc_name);
+    if unread > 0 && !app.ai_agent.show_error_log {
+        let ping_center = resp.rect.right_top() + vec2(-1.5, 1.5);
+        ui.painter().circle_filled(ping_center, 5.5, t.danger.gamma_multiply(0.32));
+        ui.painter().circle(ping_center, 3.6, t.danger, Stroke::new(1.0, t.menu_bg));
+    }
     if resp.clicked() {
         app.ai_agent.show_error_log = !app.ai_agent.show_error_log;
+        if app.ai_agent.show_error_log {
+            app.ai_agent.unread_error_count = 0;
+        }
     }
 }
 
@@ -2145,19 +2277,13 @@ fn show_conversation(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &T
                     ui.add_space(4.0);
                 }
                 ChatEntry::ToolCall { name: _, summary, is_error } => {
-                    let color = if *is_error { t.danger } else { t.accent };
-                    let mark = if *is_error { "✕" } else { "✓" };
+                    if *is_error {
+                        continue;
+                    }
                     let clean_summary = summary.replace('*', "");
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(mark).small().strong().color(color));
-                        ui.add(
-                            egui::Label::new(RichText::new(clean_summary).font(theme::ui_font(11.0)).color(if *is_error {
-                                color
-                            } else {
-                                t.text_dim
-                            }))
-                            .wrap(),
-                        );
+                        ui.label(RichText::new("✓").small().strong().color(t.accent));
+                        ui.add(egui::Label::new(RichText::new(clean_summary).font(theme::ui_font(11.0)).color(t.text_dim)).wrap());
                     });
                     ui.add_space(2.0);
                 }
@@ -3509,6 +3635,8 @@ fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context
     state.last_prompt_backend = backend_label.clone();
     state.error_notification = None;
     state.show_error_log = false;
+    state.active_turn_error_idx = None;
+    state.active_turn_error_persisted = false;
     state.messages.push(ChatEntry::User(prompt.clone()));
     state.cancel_flag.store(true, Ordering::SeqCst);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -10400,7 +10528,11 @@ fn run_api_agent_loop(
                     if !turn_ctx.tool_errors.is_empty() && turn_ctx.tool_success_count == 0 {
                         let summary = turn_ctx.tool_errors.join("; ");
                         log_turn_errors(&turn_ctx.tool_errors, if clean_text.is_empty() { &summary } else { &clean_text });
-                        let _ = tx.send(WorkerEvent::AssistantReply(if clean_text.is_empty() { format_english_error(&summary) } else { clean_text }));
+                        let _ = tx.send(WorkerEvent::AssistantReply(if clean_text.is_empty() {
+                            "Task could not be completed — see LogError for details.".into()
+                        } else {
+                            clean_text
+                        }));
                         return;
                     }
                     let reply = if !clean_text.is_empty() {
@@ -10422,9 +10554,13 @@ fn run_api_agent_loop(
                 }
                 finalize_turn_table_metadata(&control_tx, ctx, &turn_ctx);
                 if !turn_ctx.tool_errors.is_empty() {
-                    let reply_text = if clean_text.is_empty() { format_english_error(&turn_ctx.tool_errors.join("; ")) } else { clean_text };
-                    log_turn_errors(&turn_ctx.tool_errors, &reply_text);
-                    let _ = tx.send(WorkerEvent::AssistantReply(reply_text));
+                    let diag_text = if clean_text.is_empty() { format_english_error(&turn_ctx.tool_errors.join("; ")) } else { clean_text.clone() };
+                    log_turn_errors(&turn_ctx.tool_errors, &diag_text);
+                    let _ = tx.send(WorkerEvent::AssistantReply(if clean_text.is_empty() {
+                        "Task could not be completed — see LogError for details.".into()
+                    } else {
+                        clean_text
+                    }));
                     return;
                 }
                 let _ = tx.send(WorkerEvent::AssistantReply(if clean_text.is_empty() { "Done.".into() } else { clean_text }));
@@ -10541,9 +10677,13 @@ fn run_api_agent_loop(
                 }
                 finalize_turn_table_metadata(&control_tx, ctx, &turn_ctx);
                 if !turn_ctx.tool_errors.is_empty() {
-                    let reply_text = if clean.is_empty() { format_english_error(&turn_ctx.tool_errors.join("; ")) } else { clean };
-                    log_turn_errors(&turn_ctx.tool_errors, &reply_text);
-                    let _ = tx.send(WorkerEvent::AssistantReply(reply_text));
+                    let diag_text = if clean.is_empty() { format_english_error(&turn_ctx.tool_errors.join("; ")) } else { clean.clone() };
+                    log_turn_errors(&turn_ctx.tool_errors, &diag_text);
+                    let _ = tx.send(WorkerEvent::AssistantReply(if clean.is_empty() {
+                        "Task could not be completed — see LogError for details.".into()
+                    } else {
+                        clean
+                    }));
                     return;
                 }
                 let _ = tx.send(WorkerEvent::AssistantReply(if clean.is_empty() { "Done.".into() } else { clean }));
@@ -11352,8 +11492,8 @@ fn run_cli_agent_turn(
                                     turn_ctx.tool_success_count,
                                 );
                                 let llm_reason = sess.send_plain_text_turn(&diag_prompt, cancel).unwrap_or_default();
-                                let logged_reason = emit_error_log(&turn_ctx.tool_errors, &llm_reason);
-                                let _ = tx.send(WorkerEvent::AssistantReply(logged_reason));
+                                let _ = emit_error_log(&turn_ctx.tool_errors, &llm_reason);
+                                let _ = tx.send(WorkerEvent::AssistantReply("Task could not be completed — see LogError for details.".into()));
                                 stream_handled = true;
                                 break;
                             }
@@ -11445,8 +11585,8 @@ fn run_cli_agent_turn(
                     let llm_reason = run_process_cancellable_with_stdin(cmd_name, &diag_refs, diag_bytes, work_dir.as_deref(), cancel, false, 0)
                         .map(|raw| crate::ai_tools::extract_tool_invocations(&raw).1)
                         .unwrap_or_default();
-                    let logged_reason = emit_error_log(&turn_ctx.tool_errors, &llm_reason);
-                    let _ = tx.send(WorkerEvent::AssistantReply(logged_reason));
+                    let _ = emit_error_log(&turn_ctx.tool_errors, &llm_reason);
+                    let _ = tx.send(WorkerEvent::AssistantReply("Task could not be completed — see LogError for details.".into()));
                     return;
                 }
                 let final_text = clean_reply.trim();
@@ -12727,6 +12867,121 @@ mod tests {
         h.state_mut().ai_agent.show_error_log = true;
         h.run_steps(2);
         assert!(h.state().ai_agent.show_error_log);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tool_errors_route_to_log_error_with_unread_ping_and_stay_out_of_chat() {
+        use egui_kittest::kittest::Queryable;
+
+        let tmp_path = std::env::temp_dir().join(format!("gridcraft_ai_errlog_ping_test_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+        app.grid.pane = Some("aiAgent".into());
+        app.ai_agent.error_logs_loaded = true;
+        app.ai_agent.error_log_path_override = Some(tmp_path.clone());
+        app.ai_agent.last_user_prompt = "Buatkan filter untuk setiap kategori".into();
+        app.ai_agent.last_prompt_sheet = "WorldCupMatches".into();
+        app.ai_agent.last_prompt_backend = "agy · gemini-4-hydrogen-low".into();
+
+        // 1. Self-recovered tool error (exact user screenshot scenario):
+        //    `data_tools (auto_filter)` fails, then `list_commands` + `data.filter` succeed.
+        let (tx, rx) = channel();
+        app.ai_agent.worker_rx = Some(rx);
+        app.ai_agent.running = true;
+        let _ = tx.send(WorkerEvent::ToolStart { name: "data_tools".into(), args: "Running data_tools (auto_filter)…".into() });
+        let _ = tx.send(WorkerEvent::ToolDone {
+            name: "data_tools".into(),
+            summary: "Failed: unknown action `auto_filter` for `data_tools`".into(),
+            is_error: true,
+        });
+        let _ = tx.send(WorkerEvent::ToolStart { name: "list_commands".into(), args: "Searching commands…".into() });
+        let _ = tx.send(WorkerEvent::ToolDone { name: "list_commands".into(), summary: "Searched commands".into(), is_error: false });
+        let _ = tx.send(WorkerEvent::ToolStart { name: "execute_command".into(), args: "Running command data.filter…".into() });
+        let _ = tx.send(WorkerEvent::ToolDone {
+            name: "execute_command".into(),
+            summary: "Command data.filter finished".into(),
+            is_error: false,
+        });
+        let _ = tx.send(WorkerEvent::AssistantReply("Filter otomatis telah diaktifkan.".into()));
+        let _ = tx.send(WorkerEvent::Finished);
+
+        let ctx = egui::Context::default();
+        app.ai_agent.poll(&ctx);
+
+        // Chat transcript must contain ZERO error messages and NO error banner above chat!
+        assert!(app.ai_agent.error_notification.is_none(), "tool errors must not spam top banner");
+        assert!(
+            !app.ai_agent.messages.iter().any(|m| matches!(m, ChatEntry::ToolCall { is_error: true, .. })),
+            "chat must not contain error tool rows: {:?}",
+            app.ai_agent.messages
+        );
+        assert!(
+            !app.ai_agent.messages.iter().any(|m| match m {
+                ChatEntry::ToolCall { summary, .. } | ChatEntry::Assistant(summary) | ChatEntry::System(summary) =>
+                    summary.contains("auto_filter") || summary.contains("Failed:"),
+                ChatEntry::User(_) => false,
+            }),
+            "chat must not show failed tool text: {:?}",
+            app.ai_agent.messages
+        );
+        assert!(app.ai_agent.messages.iter().any(|m| matches!(m, ChatEntry::ToolCall { summary, is_error: false, .. } if summary == "Searched commands")));
+        assert!(app.ai_agent.messages.iter().any(|m| matches!(m, ChatEntry::Assistant(s) if s.contains("Filter otomatis"))));
+
+        // Error must be logged in `LogError` (and persisted to `.txt`) with unread red ping count = 1!
+        assert_eq!(app.ai_agent.error_logs.len(), 1);
+        assert_eq!(app.ai_agent.unread_error_count, 1, "LogError must trigger unread red notification ping");
+        assert!(app.ai_agent.error_logs[0].failed_steps[0].contains("data_tools: unknown action `auto_filter`"));
+        let txt = std::fs::read_to_string(&tmp_path).unwrap_or_default();
+        assert!(txt.contains("unknown action `auto_filter`"), "recovered tool error must be persisted in .txt: {txt}");
+
+        // 2. Unrecovered tool error followed by `TaskErrorLogged` merges cleanly into 1 deduplicated entry.
+        app.ai_agent.last_user_prompt = "Hapus tabel yang kosong".into();
+        let (tx2, rx2) = channel();
+        app.ai_agent.worker_rx = Some(rx2);
+        app.ai_agent.running = true;
+        let _ = tx2.send(WorkerEvent::ToolStart { name: "layout_sheet".into(), args: "Applying layout…".into() });
+        let _ = tx2.send(WorkerEvent::ToolDone { name: "layout_sheet".into(), summary: "Failed: range is empty".into(), is_error: true });
+        let _ = tx2.send(WorkerEvent::TaskErrorLogged(AiErrorLogEntry {
+            timestamp: "2026-11-24 22:30:00".into(),
+            sheet: "WorldCupMatches".into(),
+            backend: "agy · gemini-4-hydrogen-low".into(),
+            prompt: "Hapus tabel yang kosong".into(),
+            failed_steps: vec!["layout_sheet: range is empty".into()],
+            reason: "The target range had no cells left to format.".into(),
+        }));
+        let _ = tx2.send(WorkerEvent::Finished);
+        app.ai_agent.poll(&ctx);
+
+        assert_eq!(app.ai_agent.error_logs.len(), 2, "preliminary tool error + TaskErrorLogged must merge into 1 entry per turn");
+        assert_eq!(app.ai_agent.error_logs[1].reason, "The target range had no cells left to format.");
+        assert_eq!(app.ai_agent.unread_error_count, 2);
+
+        // 3. Render pane with red ping badge active, then open LogError -> unread ping clears to 0!
+        app.ai_agent.cli_status = ConnStatus::Connected("agy (gemini-4-hydrogen-low)".into());
+        app.ai_agent.active_chat_backend = AgentMode::Terminal;
+        app.ai_agent.config_expanded = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 800.0)).build_ui_state(
+            |ui, app: &mut SheetApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(3);
+        assert_eq!(h.state().ai_agent.unread_error_count, 2);
+        let _ = h.get_by_label("LogError, 2 unread errors");
+
+        h.get_by_label("LogError, 2 unread errors").click();
+        h.run_steps(2);
+        assert!(h.state().ai_agent.show_error_log);
+        assert_eq!(h.state().ai_agent.unread_error_count, 0, "opening LogError must clear the unread red ping");
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
