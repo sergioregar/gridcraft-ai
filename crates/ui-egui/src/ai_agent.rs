@@ -1679,8 +1679,11 @@ fn show_inline_status(status: &ConnStatus, ui: &mut Ui, t: &Tokens) {
     ui.label(RichText::new(label).small().color(color));
 }
 
+const CHAT_INPUT_ID: &str = "gridcraft.ai_chat_input";
+
 /// Conversation stream + pinned minimalist prompt bar.
 fn show_conversation(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &Tokens, connected: bool) {
+    let input_id = egui::Id::unique(CHAT_INPUT_ID);
     let voice_banner_h =
         if app.ai_agent.voice_listening || app.ai_agent.voice_transcribing || app.ai_agent.voice_status.is_some() { 22.0 } else { 0.0 };
     let input_area_h = 54.0 + voice_banner_h;
@@ -1712,6 +1715,7 @@ fn show_conversation(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &T
                     ] {
                         if ui.small_button(chip).on_hover_text(draft).clicked() {
                             app.ai_agent.chat_input = draft.to_string();
+                            ctx.memory_mut(|m| m.request_focus(input_id));
                         }
                     }
                 });
@@ -1853,17 +1857,24 @@ fn show_conversation(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &T
                         let resp = ui.add_enabled(
                             connected,
                             egui::TextEdit::singleline(&mut app.ai_agent.chat_input)
+                                .id(input_id)
                                 .frame(egui::Frame::NONE)
                                 .hint_text(hint)
                                 .desired_width(ui.available_width()),
                         );
-                        if resp.has_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
-                            && connected
-                            && !app.ai_agent.chat_input.trim().is_empty()
-                            && !app.ai_agent.running
-                        {
-                            trigger_send = true;
+                        // In egui, `TextEdit::singleline` drops focus (`lost_focus() == true`) on the
+                        // exact frame `Key::Enter` is pressed. Consume Enter, submit, and immediately
+                        // re-focus the chat box so the grid never steals Enter and typing continues smoothly.
+                        let enter_pressed =
+                            (resp.lost_focus() || resp.has_focus()) && ui.input(|i| !i.modifiers.shift && i.key_pressed(egui::Key::Enter));
+                        if enter_pressed && connected {
+                            ui.input_mut(|i| {
+                                i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter, .. }));
+                            });
+                            if !app.ai_agent.chat_input.trim().is_empty() && !app.ai_agent.running {
+                                trigger_send = true;
+                            }
+                            resp.request_focus();
                         }
                     });
                 });
@@ -1875,6 +1886,7 @@ fn show_conversation(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &T
         app.ai_agent.voice_status = None;
         let prompt = app.ai_agent.chat_input.trim().to_string();
         app.ai_agent.chat_input.clear();
+        ctx.memory_mut(|m| m.request_focus(input_id));
         send_chat_prompt(&mut app.ai_agent, prompt, ctx.clone());
     }
 }
@@ -2880,6 +2892,8 @@ struct TableStyleBlueprint {
     data_start_row: u32,
     data_end_row: u32,
     totals_row: Option<u32>,
+    data_row_size: Option<f32>,
+    totals_row_size: Option<f32>,
     col_blueprints: Vec<ColStyleBlueprint>,
     sparkline_templates: Vec<(u32, u32, u32, gridcraft_engine::model::Sparkline)>,
     cond_format_templates: Vec<(u32, u32, gridcraft_engine::model::CondFormat)>,
@@ -2937,6 +2951,7 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
                 return Some(json!({"ok": false, "error": "missing `commands` array"}));
             };
             let stop_on_error = params.get("stop_on_error").and_then(Value::as_bool).unwrap_or(false);
+            let reconcile_writes = params.get("reconcile_writes").and_then(Value::as_bool).unwrap_or(false);
             let label = params.get("label").and_then(Value::as_str).unwrap_or("AI Agent");
             let can_group = items.len() > 1
                 && !items.iter().any(|item| {
@@ -2948,8 +2963,19 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
             for (index, item) in items.iter().enumerate() {
                 let cmd = item.get("command").and_then(Value::as_str).unwrap_or("");
                 let p = item.get("params").cloned().unwrap_or_else(|| json!({}));
-                match app.run(cmd, if p.is_null() { json!({}) } else { p }) {
-                    Ok(v) => results.push(json!({"index": index, "command": cmd, "ok": true, "result": v})),
+                let run_params = if p.is_null() { json!({}) } else { p };
+                let written_opt = if reconcile_writes && matches!(cmd, "range.setValues" | "cell.set") {
+                    written_range_from_params(&run_params).and_then(|s| RangeRef::parse(split_sheet(&s).1))
+                } else {
+                    None
+                };
+                match app.run(cmd, run_params) {
+                    Ok(v) => {
+                        if reconcile_writes && matches!(cmd, "range.setValues" | "cell.set") {
+                            reconcile_table_styles_on_app(app, written_opt);
+                        }
+                        results.push(json!({"index": index, "command": cmd, "ok": true, "result": v}));
+                    }
                     Err(e) => {
                         results.push(json!({"index": index, "command": cmd, "ok": false, "error": e}));
                         if stop_on_error {
@@ -2963,6 +2989,12 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
             }
             let failed = results.iter().filter(|r| r.get("ok").and_then(Value::as_bool) != Some(true)).count();
             Some(json!({"ok": true, "result": {"ran": results.len(), "failed": failed, "results": results}}))
+        }
+        "ai.reconcile_table_styles" => {
+            let written =
+                params.get("range").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).and_then(|s| RangeRef::parse(split_sheet(s).1));
+            let changed = reconcile_table_styles_on_app(app, written);
+            Some(json!({"ok": true, "result": {"reconciled": changed}}))
         }
         "ai.ensure_filter" => {
             let Some(range_str) = params.get("range").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
@@ -3202,6 +3234,9 @@ fn capture_table_blueprint_from_app(app: &SheetApp) -> Option<TableStyleBlueprin
         secondary_tables.push(SecondaryTableSnapshot { range: sec_r, headers: sec_headers, data_rows });
     }
 
+    let data_row_size = sh.rows.get(&data_start_row).and_then(|info| info.size);
+    let totals_row_size = totals_row.and_then(|tr| sh.rows.get(&tr).and_then(|info| info.size));
+
     Some(TableStyleBlueprint {
         formal_table,
         orig_range,
@@ -3209,6 +3244,8 @@ fn capture_table_blueprint_from_app(app: &SheetApp) -> Option<TableStyleBlueprin
         data_start_row,
         data_end_row,
         totals_row,
+        data_row_size,
+        totals_row_size,
         col_blueprints,
         sparkline_templates,
         cond_format_templates,
@@ -3609,6 +3646,622 @@ fn apply_table_blueprint_on_app(app: &mut SheetApp, merge_requested: bool) -> bo
 
     doc.calc.recalc_all(wb);
     true
+}
+
+/// Compute the full A1 range actually written by `range.setValues` / `cell.set` parameters,
+/// expanding a top-left anchor cell (e.g. `"A15"`) by the dimensions of a 2D `values` matrix.
+#[cfg(not(target_arch = "wasm32"))]
+fn written_range_from_params(params: &Value) -> Option<String> {
+    let raw = params.get("range").or_else(|| params.get("cell")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    let base = RangeRef::parse(split_sheet(raw).1)?;
+    let (mut end_row, mut end_col) = (base.end.row, base.end.col);
+    if let Some(rows) = params.get("values").and_then(Value::as_array)
+        && !rows.is_empty()
+    {
+        let nrows = rows.len() as u32;
+        let ncols = rows.iter().filter_map(Value::as_array).map(Vec::len).max().unwrap_or(0) as u32;
+        if nrows > 0 {
+            end_row = end_row.max(base.start.row.saturating_add(nrows - 1));
+        }
+        if ncols > 0 {
+            end_col = end_col.max(base.start.col.saturating_add(ncols - 1));
+        }
+    }
+    Some(RangeRef::new(base.start, CellRef::new(end_row, end_col)).a1())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_total_row_label_for_reconcile(label: &str) -> bool {
+    if crate::ai_tools::report_is_total_label(label) {
+        return true;
+    }
+    let low = label.trim().to_ascii_lowercase();
+    let extras = ["jumlah", "keseluruhan", "ringkasan", "rata-rata", "summary", "average"];
+    extras.iter().any(|word| low == *word || low.starts_with(&format!("{word} ")) || low.starts_with(&format!("{word}:")))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn row_leftmost_text_label(sh: &gridcraft_engine::model::Sheet, row: u32, c0: u32, c1: u32) -> Option<String> {
+    for col in c0..=c1 {
+        let Some(cell) = sh.cell(CellRef::new(row, col)) else {
+            continue;
+        };
+        if cell.value.is_empty() && cell.formula.is_none() {
+            continue;
+        }
+        return match &cell.value {
+            gridcraft_engine::core::Value::Text(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => None,
+        };
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cell_has_aggregate_formula(cell: &gridcraft_engine::model::Cell) -> bool {
+    let Some(f) = &cell.formula else {
+        return false;
+    };
+    let up = f.text.trim().trim_start_matches('=').to_ascii_uppercase();
+    ["SUM(", "SUBTOTAL(", "AVERAGE(", "AVG("].iter().any(|prefix| up.starts_with(prefix))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn classify_reconcile_rows(
+    sh: &gridcraft_engine::model::Sheet,
+    data_start_row: u32,
+    end_row: u32,
+    c0: u32,
+    c1: u32,
+) -> Vec<crate::ai_tools::ReportRowRole> {
+    let row_count = (end_row.saturating_sub(data_start_row) + 1) as usize;
+    let mut rows_json: Vec<Vec<Value>> = Vec::with_capacity(row_count);
+    let mut labels: Vec<Option<String>> = Vec::with_capacity(row_count);
+
+    for r in data_start_row..=end_row {
+        let mut row_vals = Vec::with_capacity((c1 - c0 + 1) as usize);
+        for c in c0..=c1 {
+            let v = match sh.cell(CellRef::new(r, c)) {
+                Some(cell) if cell.formula.is_some() => {
+                    let txt = cell.formula.as_ref().map(|f| format!("={}", f.text)).unwrap_or_default();
+                    Value::String(txt)
+                }
+                Some(cell) => match &cell.value {
+                    gridcraft_engine::core::Value::Text(s) => Value::String(s.to_string()),
+                    gridcraft_engine::core::Value::Number(n) => json!(n),
+                    gridcraft_engine::core::Value::Bool(b) => Value::Bool(*b),
+                    gridcraft_engine::core::Value::Empty => Value::Null,
+                    other => Value::String(other.display()),
+                },
+                None => Value::Null,
+            };
+            row_vals.push(v);
+        }
+        rows_json.push(row_vals);
+        labels.push(row_leftmost_text_label(sh, r, c0, c1));
+    }
+
+    let sections = crate::ai_tools::report_section_flags(&rows_json);
+    let mut total_flags: Vec<bool> =
+        labels.iter().enumerate().map(|(idx, lbl)| !sections[idx] && lbl.as_deref().is_some_and(is_total_row_label_for_reconcile)).collect();
+
+    // Also catch an unlabelled bottom aggregate row (e.g. `"" | "" | =SUM(...)`) when earlier rows
+    // do not use aggregate formulas in those columns.
+    if row_count >= 2 && !total_flags[row_count - 1] && !sections[row_count - 1] && labels[row_count - 1].is_none() {
+        let last_r = end_row;
+        let last_has_agg = (c0..=c1).any(|c| {
+            let last_agg = sh.cell(CellRef::new(last_r, c)).is_some_and(cell_has_aggregate_formula);
+            let earlier_agg = (data_start_row..last_r).any(|r| sh.cell(CellRef::new(r, c)).is_some_and(cell_has_aggregate_formula));
+            last_agg && !earlier_agg
+        });
+        if last_has_agg {
+            total_flags[row_count - 1] = true;
+        }
+    }
+
+    let last_total = total_flags.iter().rposition(|flag| *flag);
+    (0..row_count)
+        .map(|idx| {
+            if sections[idx] {
+                crate::ai_tools::ReportRowRole::Section
+            } else if total_flags[idx] {
+                if Some(idx) == last_total { crate::ai_tools::ReportRowRole::GrandTotal } else { crate::ai_tools::ReportRowRole::Subtotal }
+            } else {
+                crate::ai_tools::ReportRowRole::LineItem
+            }
+        })
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn row_looks_like_total_style(wb: &gridcraft_engine::model::Workbook, sh: &gridcraft_engine::model::Sheet, row: u32, c0: u32, c1: u32) -> bool {
+    let width = (c1 - c0 + 1) as usize;
+    let mut bold_cnt = 0usize;
+    let mut double_bottom = false;
+    for col in c0..=c1 {
+        let st = wb.styles.get(sh.style_id(CellRef::new(row, col)));
+        if st.font.bold {
+            bold_cnt += 1;
+        }
+        if st.borders.bottom.style == gridcraft_engine::model::BorderStyle::Double {
+            double_bottom = true;
+        }
+    }
+    double_bottom || (bold_cnt >= 2 && bold_cnt * 2 >= width)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_reconcile_table_block(sh: &gridcraft_engine::model::Sheet, written: Option<RangeRef>) -> Option<RangeRef> {
+    let used = sh.used_range()?;
+    let cell_has_content = |r: u32, c: u32| sh.cell(CellRef::new(r, c)).is_some_and(|cell| !cell.value.is_empty() || cell.formula.is_some());
+
+    // If a formal Excel table overlaps or sits right above `written`, include contiguous rows appended below it.
+    if let Some(wr) = written {
+        for ft in &sh.tables {
+            let cols_overlap = wr.start.col <= ft.range.end.col && wr.end.col >= ft.range.start.col;
+            let rows_touch = wr.start.row <= ft.range.end.row.saturating_add(1) && wr.end.row >= ft.range.start.row;
+            if cols_overlap && rows_touch {
+                let mut end_row = ft.range.end.row;
+                let mut r = end_row.saturating_add(1);
+                while r <= used.end.row && (ft.range.start.col..=ft.range.end.col).any(|c| cell_has_content(r, c)) {
+                    end_row = r;
+                    r += 1;
+                }
+                return Some(RangeRef::new(ft.range.start, CellRef::new(end_row, ft.range.end.col)));
+            }
+        }
+    }
+
+    let blocks = find_sheet_table_blocks(sh);
+    if let Some(wr) = written {
+        let expanded =
+            RangeRef::new(CellRef::new(wr.start.row.saturating_sub(1), wr.start.col), CellRef::new(wr.end.row.saturating_add(1), wr.end.col));
+        if let Some((r, _, _)) = blocks.iter().find(|(br, _, _)| ranges_intersect(*br, expanded)) {
+            return Some(*r);
+        }
+    }
+    blocks.first().map(|(r, _, _)| *r)
+}
+
+/// Reconcile stale table row styles after value writes (`write_range`, `set_cell`, `range.setValues`):
+/// - Never alters custom header row styles.
+/// - Clears stale bold / double-border / tall-row-height formatting from rows that used to be a
+///   `TOTAL` row and were overwritten by newly appended line items (e.g. adding 5 products after 10).
+/// - Propagates existing column formats, alignment, borders, zebra fills, and row heights to newly
+///   appended unstyled line items.
+/// - Styles any moved/new `GrandTotal` (or `Subtotal`) row using the previous total row's style
+///   (preserving custom fills/borders/fonts) or a crisp bold + top-thin/bottom-double fallback.
+/// - Extends active `AutoFilter`, formal `Table`, and `CondFormat` ranges to cover the new rows.
+#[cfg(not(target_arch = "wasm32"))]
+fn reconcile_table_styles_on_app(app: &mut SheetApp, written_range: Option<RangeRef>) -> bool {
+    use gridcraft_engine::model::{BorderLine, BorderStyle, Color, Style, StyleId};
+
+    let bp_opt = app.ai_agent.table_blueprint.clone();
+    let Ok(doc) = app.session.doc_mut() else {
+        return false;
+    };
+    let wb = Arc::make_mut(&mut doc.wb);
+    let active_idx = wb.active_sheet();
+
+    // --- Phase 1: Inspect the active sheet (immutable borrow) and compute target styles ---
+    struct Plan {
+        block_range: RangeRef,
+        data_start_row: u32,
+        roles: Vec<crate::ai_tools::ReportRowRole>,
+        even_styles: Vec<Style>,
+        odd_styles: Vec<Style>,
+        total_styles: Vec<Style>,
+        subtotal_styles: Vec<Style>,
+        data_row_size: Option<f32>,
+        total_row_size: Option<f32>,
+        bp_old_totals_row: Option<u32>,
+        reconcile_line_rows: Vec<(u32, bool)>,
+        reconcile_grand_total_rows: Vec<u32>,
+        reconcile_subtotal_rows: Vec<u32>,
+        last_data_row: u32,
+        has_grand_total: bool,
+    }
+
+    let plan = {
+        let Some(sh) = wb.sheet(active_idx) else {
+            return false;
+        };
+        let Some(block_range) = resolve_reconcile_table_block(sh, written_range) else {
+            return false;
+        };
+        if block_range.height() < 3 || block_range.width() < 2 {
+            return false;
+        }
+        let c0 = block_range.start.col;
+        let c1 = block_range.end.col;
+        let ncols = (c1 - c0 + 1) as usize;
+
+        let matching_bp = bp_opt.as_ref().filter(|bp| {
+            bp.orig_range.start.col == c0
+                && bp.orig_range.end.col == c1
+                && bp.orig_range.start.row == block_range.start.row
+                && bp.col_blueprints.len() == ncols
+        });
+
+        let has_header = if let Some(bp) = matching_bp {
+            bp.header_row.is_some()
+        } else {
+            let mut text_headers = 0usize;
+            let mut non_empty_top = 0usize;
+            for col in c0..=c1 {
+                if let Some(cell) = sh.cell(CellRef::new(block_range.start.row, col)) {
+                    match &cell.value {
+                        gridcraft_engine::core::Value::Text(s) if !s.trim().is_empty() => {
+                            text_headers += 1;
+                            non_empty_top += 1;
+                        }
+                        gridcraft_engine::core::Value::Empty if cell.formula.is_none() => {}
+                        _ => non_empty_top += 1,
+                    }
+                }
+            }
+            text_headers > 0 && text_headers * 2 >= non_empty_top
+        };
+        let data_start_row = if has_header { block_range.start.row + 1 } else { block_range.start.row };
+        if block_range.end.row <= data_start_row {
+            return false;
+        }
+
+        // Skip completely unformatted raw data dumps where neither the sheet nor the blueprint has any style.
+        let sheet_has_style =
+            (block_range.start.row..=block_range.end.row).any(|r| (c0..=c1).any(|c| sh.style_id(CellRef::new(r, c)) != StyleId::DEFAULT));
+        let bp_has_style = matching_bp.is_some_and(|bp| {
+            bp.col_blueprints.iter().any(|cb| {
+                cb.header_style != Style::default()
+                    || cb.even_data_style != Style::default()
+                    || cb.totals_style.as_ref().is_some_and(|ts| *ts != Style::default())
+            })
+        });
+        if !sheet_has_style && !bp_has_style {
+            return false;
+        }
+
+        let roles = classify_reconcile_rows(sh, data_start_row, block_range.end.row, c0, c1);
+        let row_in_written = |r: u32| written_range.is_none_or(|wr| r >= wr.start.row && r <= wr.end.row);
+        let bp_old_totals_row = matching_bp.and_then(|bp| bp.totals_row);
+
+        // Pick clean template data rows (even & odd parity) from existing untouched LineItem rows first.
+        let pick_template_row = |want_parity: u32| -> Option<u32> {
+            let is_clean = |r: u32, role: crate::ai_tools::ReportRowRole| {
+                role == crate::ai_tools::ReportRowRole::LineItem
+                    && (r - data_start_row) % 2 == want_parity
+                    && bp_old_totals_row != Some(r)
+                    && !row_looks_like_total_style(wb, sh, r, c0, c1)
+            };
+            // 1. Clean row outside `written_range`
+            for (idx, &role) in roles.iter().enumerate() {
+                let r = data_start_row + idx as u32;
+                if is_clean(r, role) && !row_in_written(r) {
+                    return Some(r);
+                }
+            }
+            // 2. Clean styled row anywhere in `LineItem`
+            for (idx, &role) in roles.iter().enumerate() {
+                let r = data_start_row + idx as u32;
+                let has_any_style = (c0..=c1).any(|c| sh.style_id(CellRef::new(r, c)) != StyleId::DEFAULT);
+                if is_clean(r, role) && has_any_style {
+                    return Some(r);
+                }
+            }
+            // 3. Any clean row in `LineItem`
+            for (idx, &role) in roles.iter().enumerate() {
+                let r = data_start_row + idx as u32;
+                if is_clean(r, role) {
+                    return Some(r);
+                }
+            }
+            None
+        };
+
+        let even_row = pick_template_row(0).or_else(|| pick_template_row(1));
+        let odd_row = pick_template_row(1).or(even_row);
+
+        let read_row_styles = |r: u32| -> Vec<Style> { (c0..=c1).map(|c| wb.styles.get(sh.style_id(CellRef::new(r, c))).clone()).collect() };
+
+        let even_styles: Vec<Style> = if let Some(r) = even_row {
+            read_row_styles(r)
+        } else if let Some(bp) = matching_bp {
+            bp.col_blueprints.iter().map(|cb| cb.even_data_style.clone()).collect()
+        } else {
+            vec![Style::default(); ncols]
+        };
+        let odd_styles: Vec<Style> = if let Some(r) = odd_row {
+            read_row_styles(r)
+        } else if let Some(bp) = matching_bp {
+            bp.col_blueprints.iter().map(|cb| cb.odd_data_style.clone()).collect()
+        } else {
+            even_styles.clone()
+        };
+        let data_row_size = even_row.and_then(|r| sh.rows.get(&r).and_then(|info| info.size)).or_else(|| matching_bp.and_then(|bp| bp.data_row_size));
+
+        // Capture the previous TOTAL row's style BEFORE resetting stale rows so custom fills/borders survive.
+        let mut total_proto: Option<(Vec<Style>, Option<f32>)> = None;
+        for (idx, &role) in roles.iter().enumerate() {
+            let r = data_start_row + idx as u32;
+            if role == crate::ai_tools::ReportRowRole::LineItem && (bp_old_totals_row == Some(r) || row_looks_like_total_style(wb, sh, r, c0, c1)) {
+                let styles = read_row_styles(r);
+                if styles.iter().any(|s| s.font.bold || s.borders.bottom.style == BorderStyle::Double) {
+                    total_proto = Some((styles, sh.rows.get(&r).and_then(|info| info.size)));
+                    break;
+                }
+            }
+        }
+        if total_proto.is_none() {
+            for (idx, &role) in roles.iter().enumerate() {
+                let r = data_start_row + idx as u32;
+                if role == crate::ai_tools::ReportRowRole::GrandTotal && row_looks_like_total_style(wb, sh, r, c0, c1) {
+                    total_proto = Some((read_row_styles(r), sh.rows.get(&r).and_then(|info| info.size)));
+                    break;
+                }
+            }
+        }
+        if total_proto.is_none()
+            && let Some(bp) = matching_bp
+            && bp.col_blueprints.iter().any(|cb| cb.totals_style.is_some())
+        {
+            let styles =
+                bp.col_blueprints.iter().enumerate().map(|(ci, cb)| cb.totals_style.clone().unwrap_or_else(|| even_styles[ci].clone())).collect();
+            total_proto = Some((styles, bp.totals_row_size));
+        }
+
+        let last_grand_total_row =
+            roles.iter().rposition(|r| *r == crate::ai_tools::ReportRowRole::GrandTotal).map(|idx| data_start_row + idx as u32);
+
+        let (total_styles, total_row_size) = if let Some((mut proto, proto_size)) = total_proto {
+            for (ci, st) in proto.iter_mut().enumerate() {
+                st.font.bold = true;
+                if st.num_fmt.as_str() == "General" && even_styles[ci].num_fmt.as_str() != "General" {
+                    let col = c0 + ci as u32;
+                    let gt_is_numeric = last_grand_total_row
+                        .and_then(|gt| sh.cell(CellRef::new(gt, col)))
+                        .is_some_and(|cell| cell.formula.is_some() || matches!(cell.value, gridcraft_engine::core::Value::Number(_)));
+                    if gt_is_numeric {
+                        st.num_fmt = even_styles[ci].num_fmt.clone();
+                        st.align = even_styles[ci].align;
+                    }
+                }
+            }
+            let sz = proto_size.or_else(|| data_row_size.map(|s| s.max(32.0)));
+            (proto, sz)
+        } else {
+            let styles = even_styles
+                .iter()
+                .map(|base| {
+                    let mut st = base.clone();
+                    st.font.bold = true;
+                    st.borders.top = BorderLine::thin();
+                    st.borders.bottom = BorderLine { style: BorderStyle::Double, color: Color::Auto };
+                    st
+                })
+                .collect();
+            let sz = data_row_size.map(|s| s.max(32.0));
+            (styles, sz)
+        };
+
+        let subtotal_styles: Vec<Style> = even_styles
+            .iter()
+            .map(|base| {
+                let mut st = base.clone();
+                st.font.bold = true;
+                st.borders.top = BorderLine::thin();
+                st.borders.bottom = BorderLine::thin();
+                st
+            })
+            .collect();
+
+        let mut reconcile_line_rows: Vec<(u32, bool)> = Vec::new();
+        let mut reconcile_grand_total_rows: Vec<u32> = Vec::new();
+        let mut reconcile_subtotal_rows: Vec<u32> = Vec::new();
+
+        for (idx, &role) in roles.iter().enumerate() {
+            let r = data_start_row + idx as u32;
+            let in_written = row_in_written(r);
+            match role {
+                crate::ai_tools::ReportRowRole::LineItem => {
+                    let tmpl_row = if (r - data_start_row).is_multiple_of(2) { &even_styles } else { &odd_styles };
+                    let mut has_double_bottom = false;
+                    let mut has_extra_border_with_bold = false;
+                    let mut bold_excess_cnt = 0usize;
+                    let mut has_default_when_styled = false;
+                    for (ci, tmpl) in tmpl_row.iter().enumerate().take(ncols) {
+                        let sid = sh.style_id(CellRef::new(r, c0 + ci as u32));
+                        let cur = wb.styles.get(sid);
+                        if cur.borders.bottom.style == BorderStyle::Double && tmpl.borders.bottom.style != BorderStyle::Double {
+                            has_double_bottom = true;
+                        }
+                        if cur.font.bold && !tmpl.font.bold {
+                            bold_excess_cnt += 1;
+                            if cur.borders.top != tmpl.borders.top || cur.borders.bottom != tmpl.borders.bottom {
+                                has_extra_border_with_bold = true;
+                            }
+                        }
+                        if sid == StyleId::DEFAULT && *tmpl != Style::default() {
+                            has_default_when_styled = true;
+                        }
+                    }
+                    let stale_total = bp_old_totals_row == Some(r)
+                        || has_double_bottom
+                        || has_extra_border_with_bold
+                        || (bold_excess_cnt >= 2 && bold_excess_cnt * 2 >= ncols)
+                        || (bold_excess_cnt >= 1 && in_written && last_grand_total_row.is_some_and(|gt| gt > r));
+                    if stale_total {
+                        reconcile_line_rows.push((r, true));
+                    } else if in_written && has_default_when_styled {
+                        reconcile_line_rows.push((r, false));
+                    }
+                }
+                crate::ai_tools::ReportRowRole::GrandTotal => {
+                    let needs_bold = (c0..=c1).any(|c| {
+                        let cell = sh.cell(CellRef::new(r, c));
+                        let has_val = cell.is_some_and(|cl| !cl.value.is_empty() || cl.formula.is_some());
+                        has_val && !wb.styles.get(sh.style_id(CellRef::new(r, c))).font.bold
+                    });
+                    if in_written || needs_bold {
+                        reconcile_grand_total_rows.push(r);
+                    }
+                }
+                crate::ai_tools::ReportRowRole::Subtotal => {
+                    if in_written {
+                        reconcile_subtotal_rows.push(r);
+                    }
+                }
+                crate::ai_tools::ReportRowRole::Section => {}
+            }
+        }
+
+        let last_data_row = roles
+            .iter()
+            .rposition(|role| *role != crate::ai_tools::ReportRowRole::GrandTotal)
+            .map(|idx| data_start_row + idx as u32)
+            .unwrap_or(block_range.end.row);
+
+        Plan {
+            block_range,
+            data_start_row,
+            roles,
+            even_styles,
+            odd_styles,
+            total_styles,
+            subtotal_styles,
+            data_row_size,
+            total_row_size,
+            bp_old_totals_row,
+            reconcile_line_rows,
+            reconcile_grand_total_rows,
+            reconcile_subtotal_rows,
+            last_data_row,
+            has_grand_total: last_grand_total_row.is_some(),
+        }
+    };
+
+    // --- Phase 2: Intern styles before borrowing the active sheet mutably ---
+    let c0 = plan.block_range.start.col;
+    let c1 = plan.block_range.end.col;
+    let ncols = (c1 - c0 + 1) as usize;
+    let even_ids: Vec<StyleId> = plan.even_styles.iter().cloned().map(|s| wb.styles.intern(s)).collect();
+    let odd_ids: Vec<StyleId> = plan.odd_styles.iter().cloned().map(|s| wb.styles.intern(s)).collect();
+    let total_ids: Vec<StyleId> = plan.total_styles.iter().cloned().map(|s| wb.styles.intern(s)).collect();
+    let subtotal_ids: Vec<StyleId> = plan.subtotal_styles.iter().cloned().map(|s| wb.styles.intern(s)).collect();
+
+    let Some(sh_mut) = wb.sheet_mut(active_idx) else {
+        return false;
+    };
+    let mut changed = false;
+
+    for (r, full_replace) in plan.reconcile_line_rows {
+        let target_ids = if (r - plan.data_start_row).is_multiple_of(2) { &even_ids } else { &odd_ids };
+        for (ci, &target_id) in target_ids.iter().enumerate().take(ncols) {
+            let at = CellRef::new(r, c0 + ci as u32);
+            let cur_id = sh_mut.style_id(at);
+            let should_apply = if full_replace { cur_id != target_id } else { cur_id == StyleId::DEFAULT && target_id != StyleId::DEFAULT };
+            if should_apply {
+                let mut cell = sh_mut.cell(at).cloned().unwrap_or_default();
+                cell.style = target_id;
+                sh_mut.set_cell(at, cell);
+                changed = true;
+            }
+        }
+        if full_replace {
+            let cur_sz = sh_mut.rows.get(&r).and_then(|info| info.size);
+            if cur_sz != plan.data_row_size {
+                if let Some(sz) = plan.data_row_size {
+                    sh_mut.rows.entry(r).or_default().size = Some(sz);
+                } else if let Some(info) = sh_mut.rows.get_mut(&r) {
+                    info.size = None;
+                }
+                changed = true;
+            }
+        } else if let Some(sz) = plan.data_row_size
+            && sh_mut.rows.get(&r).and_then(|info| info.size).is_none()
+        {
+            sh_mut.rows.entry(r).or_default().size = Some(sz);
+            changed = true;
+        }
+    }
+
+    for r in plan.reconcile_grand_total_rows {
+        for (ci, &target_id) in total_ids.iter().enumerate().take(ncols) {
+            let at = CellRef::new(r, c0 + ci as u32);
+            if sh_mut.style_id(at) != target_id {
+                let mut cell = sh_mut.cell(at).cloned().unwrap_or_default();
+                cell.style = target_id;
+                sh_mut.set_cell(at, cell);
+                changed = true;
+            }
+        }
+        if let Some(sz) = plan.total_row_size
+            && sh_mut.rows.get(&r).and_then(|info| info.size) != Some(sz)
+        {
+            sh_mut.rows.entry(r).or_default().size = Some(sz);
+            changed = true;
+        }
+    }
+
+    let sub_size = plan.data_row_size.map(|s| s.max(29.33));
+    for r in plan.reconcile_subtotal_rows {
+        for (ci, &target_id) in subtotal_ids.iter().enumerate().take(ncols) {
+            let at = CellRef::new(r, c0 + ci as u32);
+            if sh_mut.style_id(at) != target_id {
+                let mut cell = sh_mut.cell(at).cloned().unwrap_or_default();
+                cell.style = target_id;
+                sh_mut.set_cell(at, cell);
+                changed = true;
+            }
+        }
+        if let Some(sz) = sub_size
+            && sh_mut.rows.get(&r).and_then(|info| info.size) != Some(sz)
+        {
+            sh_mut.rows.entry(r).or_default().size = Some(sz);
+            changed = true;
+        }
+    }
+
+    // --- Phase 3: Keep AutoFilter, formal Table, and CondFormat ranges aligned with new rows ---
+    if let Some(af) = sh_mut.autofilter.as_mut()
+        && af.range.start.col == c0
+        && af.range.end.col == c1
+        && af.range.start.row == plan.block_range.start.row
+        && af.range.end.row != plan.last_data_row
+    {
+        af.range.end.row = plan.last_data_row;
+        changed = true;
+    }
+
+    for table in &mut sh_mut.tables {
+        if table.range.start.col == c0
+            && table.range.end.col == c1
+            && table.range.start.row == plan.block_range.start.row
+            && (table.range.end.row != plan.block_range.end.row || table.totals_row != plan.has_grand_total)
+        {
+            table.range.end.row = plan.block_range.end.row;
+            table.totals_row = plan.has_grand_total;
+            changed = true;
+        }
+    }
+
+    for cf in &mut sh_mut.cond_formats {
+        for cr in &mut cf.ranges {
+            let covers_table_cols = cr.start.col >= c0 && cr.end.col <= c1;
+            let starts_at_data = cr.start.row == plan.data_start_row;
+            let ended_before_new_end = cr.end.row < plan.last_data_row && cr.end.row >= plan.data_start_row;
+            let matches_old_end = plan.bp_old_totals_row.is_none_or(|old_tr| cr.end.row <= old_tr);
+            if covers_table_cols && starts_at_data && ended_before_new_end && matches_old_end {
+                cr.end.row = plan.last_data_row;
+                changed = true;
+            }
+        }
+    }
+
+    let _ = plan.roles.len();
+    if changed {
+        doc.revision = doc.revision.wrapping_add(1);
+    }
+    changed
 }
 
 /// Completely delete data, cell background colors/styles, formal tables, auto-filters, chart widgets,
@@ -5456,6 +6109,8 @@ fn execute_mcp_tool(
                 return call_control(control_tx, ctx, "ai.deep_clear", json!({"range": r_str}));
             }
             let res = exec("range.setValues", args.clone())?;
+            let written_r = written_range_from_params(args).unwrap_or_default();
+            let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({"range": written_r}));
             if !turn_ctx.full_tool_access {
                 let _ = call_control(
                     control_tx,
@@ -5475,7 +6130,11 @@ fn execute_mcp_tool(
                 }
                 return call_control(control_tx, ctx, "ai.deep_clear", json!({"range": c_str}));
             }
-            exec("cell.set", args.clone())
+            let res = exec("cell.set", args.clone())?;
+            if let Some(cell_r) = written_range_from_params(args) {
+                let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({"range": cell_r}));
+            }
+            Ok(res)
         }
         "get_cell" => exec("cell.get", args.clone()),
         "create_table" => {
@@ -5648,7 +6307,11 @@ fn execute_mcp_tool(
                 let r_str = params.get("range").and_then(Value::as_str).unwrap_or("");
                 return call_control(control_tx, ctx, "ai.deep_clear", json!({"range": r_str, "all": r_str.is_empty()}));
             }
+            let written_r = if matches!(resolved.as_str(), "range.setValues" | "cell.set") { written_range_from_params(&params) } else { None };
             let res = exec(&resolved, params).map_err(|e| format!("command `{resolved}` failed: {e}"))?;
+            if let Some(r_str) = written_r {
+                let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({"range": r_str}));
+            }
             if !turn_ctx.full_tool_access {
                 let _ = call_control(control_tx, ctx, "ai.cleanup_orphaned_charts", json!({}));
             }
@@ -5697,7 +6360,7 @@ fn execute_mcp_tool(
                     control_tx,
                     ctx,
                     "ai.batch_execute",
-                    json!({"commands": prepared, "stop_on_error": stop_on_error, "label": "AI Batch"}),
+                    json!({"commands": prepared, "stop_on_error": stop_on_error, "reconcile_writes": true, "label": "AI Batch"}),
                 )?;
                 if let Some(arr) = batch_out.get("results").and_then(Value::as_array) {
                     results.extend(arr.iter().cloned());
@@ -6386,10 +7049,9 @@ fn run_api_agent_loop(
         return;
     }
 
-    // Capture Table 1's style & formula blueprint before the turn executes (legacy merge helper).
-    if !full_tool_access {
-        let _ = call_control(&control_tx, ctx, "ai.capture_blueprint", json!({}));
-    }
+    // Capture Table 1's style blueprint before the turn executes so row appends can preserve
+    // custom total/data styles and clear stale formatting from overwritten summary rows.
+    let _ = call_control(&control_tx, ctx, "ai.capture_blueprint", json!({}));
 
     let is_slm = crate::ai_tools::is_slm_model(is_local, model);
     let (live_wb_context, sheet_is_empty, has_tables) = build_adaptive_workbook_context(&control_tx, ctx, is_slm);
@@ -7264,9 +7926,7 @@ fn run_cli_agent_turn(
         return;
     }
 
-    if !full_tool_access {
-        let _ = call_control(&control_tx, ctx, "ai.capture_blueprint", json!({}));
-    }
+    let _ = call_control(&control_tx, ctx, "ai.capture_blueprint", json!({}));
     let (live_wb_context, sheet_is_empty, has_tables) = build_adaptive_workbook_context(&control_tx, ctx, true);
     let (intent, intent_guidance) = crate::ai_tools::analyze_user_intent(user_prompt, sheet_is_empty, has_tables);
     let catalog = if full_tool_access && include_command_catalog { fetch_command_catalog(&control_tx, ctx) } else { Vec::new() };
@@ -8414,5 +9074,238 @@ mod tests {
         assert_eq!(extract_filter_values(filt_a.as_object().unwrap()), Some(json!(["Electronics"])));
         let filt_b = json!({"column": "Category", "values": ["Electronics", "Audio"]});
         assert_eq!(extract_filter_values(filt_b.as_object().unwrap()), Some(json!(["Electronics", "Audio"])));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chat_enter_submits_prompt_and_keeps_focus_in_input() {
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+        app.grid.pane = Some("aiAgent".into());
+        app.ai_agent.mode = AgentMode::Ollama;
+        app.ai_agent.ollama_status = ConnStatus::Connected("local-test".into());
+        app.ai_agent.ollama_url = "http://127.0.0.1:1".into();
+        app.ai_agent.ollama_model = "test-slm".into();
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 800.0)).build_ui_state(
+            |ui, app: &mut SheetApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(3);
+
+        let input_id = egui::Id::unique(CHAT_INPUT_ID);
+        h.ctx.memory_mut(|m| m.request_focus(input_id));
+        h.run_steps(2);
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(input_id), "chat input must start focused");
+
+        h.input_mut().events.push(egui::Event::Text("Tambah 5 produk".into()));
+        h.run_steps(2);
+        assert_eq!(h.state().ai_agent.chat_input, "Tambah 5 produk");
+
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+
+        assert!(h.state().ai_agent.chat_input.is_empty(), "Enter must clear and submit chat input");
+        assert!(
+            h.state().ai_agent.messages.iter().any(|m| matches!(m, ChatEntry::User(s) if s == "Tambah 5 produk")),
+            "Enter must submit the user message to chat history"
+        );
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(input_id), "focus must stay in the AI chat input after Enter");
+        assert_eq!(
+            h.state().session.active().map(|d| d.selection.active),
+            Some(CellRef::new(0, 0)),
+            "grid must not consume Enter or move active cell away from A1"
+        );
+
+        // Continuing to type immediately goes into the chat box, not into cell A1.
+        h.input_mut().events.push(egui::Event::Text("lagi".into()));
+        h.run_steps(2);
+        assert_eq!(h.state().ai_agent.chat_input, "lagi");
+        assert!(h.state().editor.is_none(), "typing after Enter must stay in chat, not open cell editor");
+
+        h.state_mut().ai_agent.cancel_task();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn reconcile_table_styles_clears_stale_total_bold_when_appending_products() {
+        use gridcraft_engine::model::{BorderLine, BorderStyle, Color, Fill, NumFmt, Style};
+
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+
+        // Build a 10-product table on A4:D15 (Row 4 Header, Rows 5..14 Products 1..10, Row 15 TOTAL).
+        let mut initial_rows = vec![json!(["Product", "Qty", "Price", "Total"])];
+        for i in 1..=10u32 {
+            let row_1 = i + 4;
+            initial_rows.push(json!([format!("Product {i}"), i, 100 * i, format!("=B{row_1}*C{row_1}")]));
+        }
+        initial_rows.push(json!(["TOTAL", "=SUM(B5:B14)", "", "=SUM(D5:D14)"]));
+        assert!(app.run("range.setValues", json!({"range": "A4:D15", "values": initial_rows})).is_ok());
+        assert!(app.run("data.filter", json!({"range": "A4:D14"})).is_ok());
+
+        // Apply custom header green fill (#D9EAD3), data formats & row height, cell C7 highlight (#F4CCCC),
+        // and bold + top-thin/bottom-double + custom yellow fill (#FFF2CC) on Row 15 TOTAL.
+        let green = Color::from_hex("#D9EAD3").unwrap();
+        let yellow = Color::from_hex("#FFF2CC").unwrap();
+        let red = Color::from_hex("#F4CCCC").unwrap();
+        {
+            let doc = app.session.doc_mut().unwrap();
+            let wb = Arc::make_mut(&mut doc.wb);
+            let mut hdr_style = Style::default();
+            hdr_style.font.bold = true;
+            hdr_style.fill = Fill::solid(green);
+            let hdr_id = wb.styles.intern(hdr_style);
+
+            let data_text_id = wb.styles.intern(Style::default());
+            let qty_style = Style { num_fmt: NumFmt::new("#,##0"), ..Default::default() };
+            let qty_id = wb.styles.intern(qty_style);
+            let money_style = Style { num_fmt: NumFmt::new("$#,##0"), ..Default::default() };
+            let money_id = wb.styles.intern(money_style.clone());
+            let mut red_money = money_style.clone();
+            red_money.fill = Fill::solid(red);
+            let red_id = wb.styles.intern(red_money);
+
+            let mut tot_text = Style::default();
+            tot_text.font.bold = true;
+            tot_text.fill = Fill::solid(yellow);
+            tot_text.borders.top = BorderLine::thin();
+            tot_text.borders.bottom = BorderLine { style: BorderStyle::Double, color: Color::Auto };
+            let tot_text_id = wb.styles.intern(tot_text.clone());
+
+            let mut tot_money = tot_text;
+            tot_money.num_fmt = NumFmt::new("$#,##0");
+            let tot_money_id = wb.styles.intern(tot_money);
+
+            let sh = wb.sheet_mut(0).unwrap();
+            for c in 0..4 {
+                let mut cell = sh.cell(CellRef::new(3, c)).cloned().unwrap_or_default();
+                cell.style = hdr_id;
+                sh.set_cell(CellRef::new(3, c), cell);
+            }
+            for r in 4..14 {
+                for (c, sid) in [(0, data_text_id), (1, qty_id), (2, money_id), (3, money_id)] {
+                    let mut cell = sh.cell(CellRef::new(r, c)).cloned().unwrap_or_default();
+                    cell.style = if r == 6 && c == 2 { red_id } else { sid };
+                    sh.set_cell(CellRef::new(r, c), cell);
+                }
+                sh.rows.entry(r).or_default().size = Some(25.33);
+            }
+            for (c, sid) in [(0, tot_text_id), (1, tot_text_id), (2, tot_text_id), (3, tot_money_id)] {
+                let mut cell = sh.cell(CellRef::new(14, c)).cloned().unwrap_or_default();
+                cell.style = sid;
+                sh.set_cell(CellRef::new(14, c), cell);
+            }
+            sh.rows.entry(14).or_default().size = Some(32.0);
+        }
+
+        // Capture pre-turn blueprint just like every AI turn does.
+        let _ = handle_ai_custom_control(&mut app, "ai.capture_blueprint", &json!({}));
+
+        // Append 5 more products (Products 11..15 at Rows 15..19) and move TOTAL to Row 20.
+        let mut append_rows = Vec::new();
+        for i in 11..=15u32 {
+            let row_1 = i + 4;
+            append_rows.push(json!([format!("Product {i}"), i, 100 * i, format!("=B{row_1}*C{row_1}")]));
+        }
+        append_rows.push(json!(["TOTAL", "=SUM(B5:B19)", "", "=SUM(D5:D19)"]));
+        assert!(app.run("range.setValues", json!({"range": "A15:D20", "values": append_rows})).is_ok());
+
+        // Before reconciling, Row 15 (Product 11) still has the stale TOTAL bold + double border!
+        {
+            let doc = app.session.doc().unwrap();
+            let sh = doc.wb.sheet(0).unwrap();
+            let stale = doc.wb.styles.get(sh.style_id(CellRef::new(14, 0)));
+            assert!(stale.font.bold, "pre-condition: overwritten Row 15 starts with stale bold");
+            assert_eq!(stale.borders.bottom.style, BorderStyle::Double);
+        }
+
+        // Run style reconciliation.
+        let reply = handle_ai_custom_control(&mut app, "ai.reconcile_table_styles", &json!({"range": "A15:D20"})).unwrap();
+        assert_eq!(reply.get("ok").and_then(Value::as_bool), Some(true));
+
+        let doc = app.session.doc().unwrap();
+        let sh = doc.wb.sheet(0).unwrap();
+
+        // 1. Header Row 4 keeps its custom green fill and bold.
+        let hdr = doc.wb.styles.get(sh.style_id(CellRef::new(3, 0)));
+        assert!(hdr.font.bold);
+        assert_eq!(hdr.fill, Fill::solid(green));
+
+        // 2. Untouched highlighted cell C7 (Product 3 Price) keeps its custom red fill.
+        let c7 = doc.wb.styles.get(sh.style_id(CellRef::new(6, 2)));
+        assert_eq!(c7.fill, Fill::solid(red));
+
+        // 3. Row 15 (Product 11, old TOTAL row) is NO LONGER bold, has no double border, no yellow fill,
+        //    inherited `$#,##0` on column D, and restored normal data row height.
+        let p11_a = doc.wb.styles.get(sh.style_id(CellRef::new(14, 0)));
+        let p11_d = doc.wb.styles.get(sh.style_id(CellRef::new(14, 3)));
+        assert!(!p11_a.font.bold, "Product 11 col A must no longer be bold");
+        assert!(!p11_d.font.bold, "Product 11 col D must no longer be bold");
+        assert_eq!(p11_a.borders.bottom.style, BorderStyle::None, "stale double border must be cleared");
+        assert_eq!(p11_a.fill, Fill::default(), "stale TOTAL fill must be cleared from Product 11");
+        assert_eq!(p11_d.num_fmt.as_str(), "$#,##0", "Product 11 col D must keep currency format");
+        assert_eq!(sh.rows.get(&14).and_then(|i| i.size), Some(25.33));
+
+        // 4. Rows 16..19 (Products 12..15) inherit regular data style + `$#,##0` + data height.
+        for r in 15..19 {
+            let st_a = doc.wb.styles.get(sh.style_id(CellRef::new(r, 0)));
+            let st_d = doc.wb.styles.get(sh.style_id(CellRef::new(r, 3)));
+            assert!(!st_a.font.bold);
+            assert_eq!(st_d.num_fmt.as_str(), "$#,##0");
+            assert_eq!(sh.rows.get(&r).and_then(|i| i.size), Some(25.33));
+        }
+
+        // 5. Row 20 (new TOTAL) gets bold + top thin + bottom double + preserved yellow fill + `$#,##0` + 32px height.
+        let tot_a = doc.wb.styles.get(sh.style_id(CellRef::new(19, 0)));
+        let tot_d = doc.wb.styles.get(sh.style_id(CellRef::new(19, 3)));
+        assert!(tot_a.font.bold, "new TOTAL col A must be bold");
+        assert!(tot_d.font.bold, "new TOTAL col D must be bold");
+        assert_eq!(tot_a.borders.top.style, BorderStyle::Thin);
+        assert_eq!(tot_a.borders.bottom.style, BorderStyle::Double);
+        assert_eq!(tot_a.fill, Fill::solid(yellow), "custom TOTAL fill must move to new TOTAL row");
+        assert_eq!(tot_d.num_fmt.as_str(), "$#,##0");
+        assert_eq!(sh.rows.get(&19).and_then(|i| i.size), Some(32.0));
+
+        // 6. AutoFilter extended from A4:D14 to A4:D19 (all 15 products, excluding TOTAL row).
+        assert_eq!(sh.autofilter.as_ref().map(|af| af.range.a1()), Some("A4:D19".to_string()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn reconcile_table_styles_handles_plain_bold_only_total_row() {
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+        let mut rows = Vec::new();
+        for i in 1..=10u32 {
+            rows.push(json!([format!("Product {i}"), i * 10]));
+        }
+        rows.push(json!(["TOTAL", "=SUM(B1:B10)"]));
+        assert!(app.run("range.setValues", json!({"range": "A1:B11", "values": rows})).is_ok());
+        assert!(app.run("home.bold", json!({"range": "A11:B11", "on": true})).is_ok());
+
+        let _ = handle_ai_custom_control(&mut app, "ai.capture_blueprint", &json!({}));
+
+        let mut more = Vec::new();
+        for i in 11..=15u32 {
+            more.push(json!([format!("Product {i}"), i * 10]));
+        }
+        more.push(json!(["TOTAL", "=SUM(B1:B15)"]));
+        assert!(app.run("range.setValues", json!({"range": "A11:B16", "values": more})).is_ok());
+        let _ = handle_ai_custom_control(&mut app, "ai.reconcile_table_styles", &json!({"range": "A11:B16"}));
+
+        let doc = app.session.doc().unwrap();
+        let sh = doc.wb.sheet(0).unwrap();
+        assert!(!doc.wb.styles.get(sh.style_id(CellRef::new(10, 0))).font.bold, "Product 11 must not stay bold");
+        assert!(!doc.wb.styles.get(sh.style_id(CellRef::new(10, 1))).font.bold, "Product 11 value must not stay bold");
+        assert!(doc.wb.styles.get(sh.style_id(CellRef::new(15, 0))).font.bold, "new TOTAL at row 16 must be bold");
+        assert!(doc.wb.styles.get(sh.style_id(CellRef::new(15, 1))).font.bold, "new TOTAL value at row 16 must be bold");
     }
 }
