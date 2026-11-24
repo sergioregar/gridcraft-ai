@@ -616,7 +616,8 @@ Decide the intent of every message first:
    truncated labels in a finished sheet.
 Rules for every action: read before writing; prefer one focused tool call or a small
 execute_commands batch; verify structural edits with read_range/inspect_workbook; never fabricate
-command ids or results; if a command fails, read the error and retry once, then say what failed.
+command ids or results; if a command fails, read the error, retry once, and if still failing explain
+clearly why it failed (never claim a failed step succeeded).
 Ask at most one short clarifying question only when the intent cannot be determined.
 Always reply in English, whatever language the user writes in.
 ";
@@ -723,6 +724,7 @@ pub(crate) fn tool_names(full_access: bool, allow_ui: bool) -> Vec<&'static str>
             "select",
             "sort_range",
             "filter_range",
+            "copy_table",
             "create_report",
             "layout_sheet",
             "undo",
@@ -873,10 +875,11 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "clear_range",
-                "description": "Delete cell contents, backgrounds, formal tables, conditional formats, sparklines and chart widgets. Pass range for one area or all=true for the entire active sheet. Prefer the narrower edit.clearContents/edit.clearFormats commands when you only want to clear data or formats.",
+                "description": "Delete cell contents, backgrounds, formal tables, conditional formats, sparklines and chart widgets. Pass `table` (e.g. 2 or \"Table 2\") to remove one specific table, `range` for one area, or `all: true` for the entire active sheet.",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "table": {"description": "Optional table indicator (e.g. 2 or \"Table 2\") to delete only that table"},
                         "range": {"type": "string", "description": "A1 range to clear"},
                         "all": {"type": "boolean", "description": "True clears the entire active sheet"}
                     }
@@ -915,6 +918,25 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
     ];
 
     if full_access {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "copy_table",
+                "description": "Copy one or more identified tables (Table 1, Table 2, …) from a source sheet to the current active sheet (or `target_sheet`), preserving styles, widths, heights and shifted formulas.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "source_sheet": {"type": "string", "description": "Current name of the sheet to copy from (check WORKBOOK SHEETS & TABLE INDICATORS)"},
+                        "tables": {"type": "array", "description": "List of table indices or names to copy, e.g. [2] or [1, 3] or [\"Table 2\"]"},
+                        "table": {"description": "Single table index or name to copy, e.g. 2 or \"Table 2\""},
+                        "source_range": {"type": "string", "description": "Optional explicit A1 range such as Sheet1!F4:H10"},
+                        "target_sheet": {"type": "string", "description": "Optional destination sheet name (defaults to current active sheet)"},
+                        "target_cell": {"type": "string", "description": "Optional destination top-left cell (default A1 on empty sheet)"},
+                        "layout": {"type": "string", "enum": ["stack", "side_by_side"], "description": "Layout when copying multiple tables"}
+                    }
+                }
+            }
+        }));
         tools.push(json!({
             "type": "function",
             "function": {
@@ -1417,11 +1439,29 @@ pub(crate) fn openai_tools_slm() -> Value {
         {
             "type": "function",
             "function": {
-                "name": "clear_range",
-                "description": "Clear cells or wipe the whole active sheet (`all: true`).",
+                "name": "copy_table",
+                "description": "Copy specific table(s) (`Table 1`, `Table 2`, …) from `source_sheet` to the active sheet with styles and shifted formulas.",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "source_sheet": {"type": "string"},
+                        "tables": {"type": "array"},
+                        "table": {},
+                        "source_range": {"type": "string"},
+                        "target_cell": {"type": "string"}
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "clear_range",
+                "description": "Clear one table (`table: 2`), a range (`range`), or the whole active sheet (`all: true`).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "table": {},
                         "range": {"type": "string"},
                         "all": {"type": "boolean"}
                     }
@@ -1584,6 +1624,13 @@ pub(crate) fn analyze_user_intent(prompt: &str, sheet_is_empty: bool, has_tables
 
     if has_any(&["hapus semua", "bersihkan semua", "kosongkan sheet", "clear all", "delete all", "wipe sheet", "reset sheet"]) {
         return (UserIntent::ClearSheet, "INTENT: Clear sheet. Call `clear_range` with `{\"all\": true}`.");
+    }
+
+    if has_any(&["salin", "copy", "duplikat", "duplicate", "ambil data", "pindahkan tabel", "pindahkan table"]) {
+        return (
+            UserIntent::GeneralWorkOrder,
+            "INTENT: Copy specific table(s) between sheets. Inspect WORKBOOK SHEETS & TABLE INDICATORS and call `copy_table` with `source_sheet` and `tables` (e.g. [2] or [1, 3]) or `source_range`.",
+        );
     }
 
     if has_any(&["rapikan", "berantakan", "###", "terpotong", "kepotong", "autofit", "tidy", "cramped", "clean layout", "fix width", "lebar kolom"])
@@ -1816,6 +1863,8 @@ const KNOWN_MCP_TOOLS: &[&str] = &[
     "get_cell",
     "format_range",
     "create_table",
+    "copy_table",
+    "copy_tables",
     "insert_chart",
     "clear_range",
     "delete_chart",

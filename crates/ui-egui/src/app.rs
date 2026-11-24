@@ -145,6 +145,9 @@ impl SheetApp {
         if let Some(doc) = active_doc {
             self.ai_agent.use_document_session(doc);
         }
+        if let Some(wb) = self.session.active().map(|document| document.wb.clone()) {
+            self.ai_agent.sync_sheet_state(&wb);
+        }
         self.ai_agent.retain_document_sessions(&open_docs);
         // The AI Agent's own in-process control channel: it runs tools for the agent (any engine or
         // UI command) and polls backend workers.

@@ -378,6 +378,7 @@ pub enum WorkerEvent {
         is_error: bool,
     },
     AssistantReply(String),
+    TaskErrorLogged(AiErrorLogEntry),
     Error(String),
     ConnectionLost {
         mode: AgentMode,
@@ -394,11 +395,42 @@ pub enum WorkerEvent {
     Finished,
 }
 
-/// One file's AI chat session: its History and the input draft, parked while another file is active.
+/// One recorded AI Agent prompt/task failure, persisted to `ai_agent_error_log.txt` and browsable
+/// via the dedicated `LogError` button in the AI Agent pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiErrorLogEntry {
+    pub timestamp: String,
+    pub sheet: String,
+    pub backend: String,
+    pub prompt: String,
+    pub failed_steps: Vec<String>,
+    pub reason: String,
+}
+
+/// Identified table block on a sheet (formal Excel table or 2D connected grid table), used for
+/// visual grid badges (`Table 1`, `Table 2`, …) and cross-sheet AI table selection/copying.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SheetTableIndicator {
+    pub index: usize,
+    pub name: String,
+    pub display_label: String,
+    pub range: RangeRef,
+    pub header_row: Option<u32>,
+    pub data_start_row: u32,
+    pub data_end_row: u32,
+    pub totals_row: Option<u32>,
+    pub headers: Vec<String>,
+    pub is_formal: bool,
+}
+
+/// One file's AI chat session: its History, draft, and sheet navigation memory parked per workbook.
 #[derive(Default)]
 struct ChatSession {
     messages: Vec<ChatEntry>,
     input: String,
+    tracked_active_sheet: Option<(u64, String)>,
+    tracked_sheets: Vec<(u64, String)>,
+    pending_sheet_events: Vec<String>,
 }
 
 /// State of the AI Agent panel.
@@ -507,6 +539,24 @@ pub struct AiAgentState {
     pub show_custom_api_model: bool,
     /// Optional custom Ollama server URL toggle on the Local tab.
     pub show_ollama_url: bool,
+    /// Persistent AI Agent error log entries (newest last in Vec, rendered newest-first in `LogError`).
+    pub error_logs: Vec<AiErrorLogEntry>,
+    error_logs_loaded: bool,
+    /// When true, displays the dedicated AI Agent Error Log viewer inside the pane.
+    pub show_error_log: bool,
+    /// When true (default), renders crisp `Table 1`, `Table 2`, … indicator badges on the grid
+    /// while the AI Agent pane is open.
+    pub show_table_badges: bool,
+    /// Metadata of the currently active/last submitted prompt so backend errors also log cleanly.
+    last_user_prompt: String,
+    last_prompt_sheet: String,
+    last_prompt_backend: String,
+    /// Tracked active sheet `(uid, name)` and full workbook sheet roster for instant switch/rename awareness.
+    tracked_active_sheet: Option<(u64, String)>,
+    tracked_sheets: Vec<(u64, String)>,
+    pending_sheet_events: Vec<String>,
+    /// Cached 2D table indicators for the current active sheet (recomputed only when `Arc<Sheet>` changes).
+    table_indicators_cache: Option<(std::sync::Weak<gridcraft_engine::model::Sheet>, Vec<SheetTableIndicator>)>,
     /// Snapshot of Table 1's style/formula/table blueprint before the turn starts so merged tables match Table 1!
     #[cfg(not(target_arch = "wasm32"))]
     table_blueprint: Option<TableStyleBlueprint>,
@@ -594,6 +644,17 @@ impl Default for AiAgentState {
             config_expanded: true,
             show_custom_api_model: false,
             show_ollama_url: false,
+            error_logs: Vec::new(),
+            error_logs_loaded: false,
+            show_error_log: false,
+            show_table_badges: true,
+            last_user_prompt: String::new(),
+            last_prompt_sheet: String::new(),
+            last_prompt_backend: String::new(),
+            tracked_active_sheet: None,
+            tracked_sheets: Vec::new(),
+            pending_sheet_events: Vec::new(),
+            table_indicators_cache: None,
             #[cfg(not(target_arch = "wasm32"))]
             table_blueprint: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -881,7 +942,13 @@ impl AiAgentState {
             self.worker_rx = None;
         }
         if let Some(previous) = self.session_doc.take() {
-            let mut session = ChatSession { messages: std::mem::take(&mut self.messages), input: std::mem::take(&mut self.chat_input) };
+            let mut session = ChatSession {
+                messages: std::mem::take(&mut self.messages),
+                input: std::mem::take(&mut self.chat_input),
+                tracked_active_sheet: self.tracked_active_sheet.take(),
+                tracked_sheets: std::mem::take(&mut self.tracked_sheets),
+                pending_sheet_events: std::mem::take(&mut self.pending_sheet_events),
+            };
             if was_running {
                 session.messages.push(ChatEntry::System("Task stopped because the active file changed.".into()));
             }
@@ -890,9 +957,129 @@ impl AiAgentState {
         let session = self.sessions.remove(&doc).unwrap_or_default();
         self.messages = session.messages;
         self.chat_input = session.input;
+        self.tracked_active_sheet = session.tracked_active_sheet;
+        self.tracked_sheets = session.tracked_sheets;
+        self.pending_sheet_events = session.pending_sheet_events;
+        self.table_indicators_cache = None;
         self.session_doc = Some(doc);
         self.error_notification = None;
         self.reset_agy_session();
+    }
+
+    /// Track live active sheet switches, sheet renames (using stable `SheetUid`), and added/deleted
+    /// sheets every frame so the AI Agent always knows which sheet is active and what any renamed
+    /// sheet used to be called.
+    pub fn sync_sheet_state(&mut self, wb: &gridcraft_engine::model::Workbook) {
+        let cur_sheets: Vec<(u64, String)> = wb.sheets.iter().map(|s| (s.uid.get(), s.name.clone())).collect();
+        let active_idx = wb.active_sheet();
+        let cur_active = wb.sheet(active_idx).map(|s| (s.uid.get(), s.name.clone()));
+
+        let prev_sheets = std::mem::replace(&mut self.tracked_sheets, cur_sheets.clone());
+        let prev_active = std::mem::replace(&mut self.tracked_active_sheet, cur_active.clone());
+
+        if !prev_sheets.is_empty() {
+            // 1. Detect sheet renames (same stable `SheetUid`, different name).
+            for (uid, new_name) in &cur_sheets {
+                if let Some((_, old_name)) = prev_sheets.iter().find(|(old_uid, _)| old_uid == uid)
+                    && old_name != new_name
+                {
+                    let evt = format!("Sheet \"{old_name}\" was renamed to \"{new_name}\".");
+                    self.push_sheet_event(evt);
+                    if !self.messages.is_empty() {
+                        self.messages.push(ChatEntry::System(format!("Renamed sheet \"{old_name}\" → \"{new_name}\"")));
+                    }
+                }
+            }
+            // 2. Detect newly added sheets.
+            for (uid, new_name) in &cur_sheets {
+                if !prev_sheets.iter().any(|(old_uid, _)| old_uid == uid) {
+                    self.push_sheet_event(format!("New sheet \"{new_name}\" was added."));
+                }
+            }
+            // 3. Detect deleted sheets.
+            for (old_uid, old_name) in &prev_sheets {
+                if !cur_sheets.iter().any(|(uid, _)| uid == old_uid) {
+                    self.push_sheet_event(format!("Sheet \"{old_name}\" was removed."));
+                }
+            }
+        }
+
+        // 4. Detect active sheet switch (different `SheetUid`).
+        if let (Some((prev_uid, prev_name)), Some((cur_uid, cur_name))) = (&prev_active, &cur_active)
+            && prev_uid != cur_uid
+        {
+            // If the previous sheet was just renamed too, report its current name cleanly.
+            let from_label = cur_sheets.iter().find(|(u, _)| u == prev_uid).map(|(_, n)| n.as_str()).unwrap_or(prev_name.as_str());
+            self.push_sheet_event(format!("User switched active sheet from \"{from_label}\" to \"{cur_name}\"."));
+            if !self.messages.is_empty() {
+                self.messages.push(ChatEntry::System(format!("Switched to sheet \"{cur_name}\"")));
+            }
+            self.table_indicators_cache = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.table_blueprint = None;
+            }
+        }
+    }
+
+    fn push_sheet_event(&mut self, event: String) {
+        if self.pending_sheet_events.last().is_some_and(|last| last == &event) {
+            return;
+        }
+        self.pending_sheet_events.push(event);
+        if self.pending_sheet_events.len() > 12 {
+            let excess = self.pending_sheet_events.len() - 12;
+            self.pending_sheet_events.drain(..excess);
+        }
+    }
+
+    /// Cached 2D table indicators for `sheet` (recomputed only when the `Arc<Sheet>` changes).
+    pub(crate) fn active_sheet_table_indicators(&mut self, sheet: &Arc<gridcraft_engine::model::Sheet>) -> &[SheetTableIndicator] {
+        let hit = self.table_indicators_cache.as_ref().is_some_and(|(weak, _)| weak.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, sheet)));
+        if !hit {
+            let detected = detect_sheet_table_indicators(sheet);
+            self.table_indicators_cache = Some((Arc::downgrade(sheet), detected));
+        }
+        self.table_indicators_cache.as_ref().map(|(_, v)| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// Load persisted AI Agent error logs from `ai_agent_error_log.txt` once per session.
+    pub fn ensure_error_logs_loaded(&mut self) {
+        if self.error_logs_loaded {
+            return;
+        }
+        self.error_logs_loaded = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let loaded = load_error_logs_from_file(&ai_error_log_path());
+            if !loaded.is_empty() {
+                self.error_logs = loaded;
+            }
+        }
+    }
+
+    /// Append a failed prompt entry to memory and persist it to `ai_agent_error_log.txt`.
+    pub fn record_error_log(&mut self, entry: AiErrorLogEntry) {
+        self.ensure_error_logs_loaded();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = append_error_log_to_file(&ai_error_log_path(), &entry);
+        }
+        self.error_logs.push(entry);
+        if self.error_logs.len() > 200 {
+            let excess = self.error_logs.len() - 200;
+            self.error_logs.drain(..excess);
+        }
+    }
+
+    /// Clear all stored AI Agent error logs in memory and in `ai_agent_error_log.txt`.
+    pub fn clear_error_logs(&mut self) {
+        self.error_logs.clear();
+        self.error_logs_loaded = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = clear_error_log_file(&ai_error_log_path());
+        }
     }
 
     /// Forgets the sessions of documents that are no longer open.
@@ -1103,14 +1290,40 @@ impl AiAgentState {
                         self.messages.push(ChatEntry::Assistant(clean));
                     }
                 }
+                WorkerEvent::TaskErrorLogged(entry) => {
+                    self.record_error_log(entry);
+                }
                 WorkerEvent::Error(e) => {
                     self.running = false;
-                    self.notify_error(e);
+                    let eng = format_english_error(&e);
+                    self.notify_error(eng.clone());
+                    if !self.last_user_prompt.is_empty() {
+                        let entry = AiErrorLogEntry {
+                            timestamp: current_local_timestamp(),
+                            sheet: if self.last_prompt_sheet.is_empty() { "Sheet1".into() } else { self.last_prompt_sheet.clone() },
+                            backend: self.last_prompt_backend.clone(),
+                            prompt: self.last_user_prompt.clone(),
+                            failed_steps: vec![e],
+                            reason: eng,
+                        };
+                        self.record_error_log(entry);
+                    }
                 }
                 WorkerEvent::ConnectionLost { mode, reason } => {
                     self.running = false;
                     let eng_reason = format_english_error(&reason);
                     self.notify_error(format!("{eng_reason} — task stopped."));
+                    if !self.last_user_prompt.is_empty() {
+                        let entry = AiErrorLogEntry {
+                            timestamp: current_local_timestamp(),
+                            sheet: if self.last_prompt_sheet.is_empty() { "Sheet1".into() } else { self.last_prompt_sheet.clone() },
+                            backend: self.last_prompt_backend.clone(),
+                            prompt: self.last_user_prompt.clone(),
+                            failed_steps: vec![reason],
+                            reason: format!("{eng_reason} — connection was lost while running the task."),
+                        };
+                        self.record_error_log(entry);
+                    }
                     self.disconnect_mode(mode, Some(eng_reason));
                     self.config_expanded = true;
                 }
@@ -1217,6 +1430,7 @@ impl AiAgentState {
 pub fn show(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     ui.set_width(ui.available_width());
+    app.ai_agent.ensure_error_logs_loaded();
 
     // Proactively scan local Ollama once so SLM users have their installed models ready immediately.
     if !app.ai_agent.ollama_scanned && !app.ai_agent.ollama_scanning && app.ai_agent.mode == AgentMode::Ollama {
@@ -1231,6 +1445,14 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
     } else {
         show_setup_drawer(app, ui, ctx, &t, connected);
     }
+
+    if app.ai_agent.show_error_log {
+        ui.add_space(6.0);
+        show_error_log_view(app, ui, &t);
+        return;
+    }
+
+    show_active_sheet_strip(app, ui, &t);
 
     if let Some(err_msg) = app.ai_agent.error_notification.clone() {
         ui.add_space(4.0);
@@ -1247,6 +1469,9 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
                         if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
                             dismiss = true;
                         }
+                        if ui.small_button("LogError").on_hover_text("Open AI Agent Error Log").clicked() {
+                            app.ai_agent.show_error_log = true;
+                        }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add(egui::Label::new(RichText::new(err_msg).font(theme::ui_font(11.5)).color(t.text)).wrap());
                         });
@@ -1260,6 +1485,160 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
 
     ui.add_space(6.0);
     show_conversation(app, ui, ctx, &t, connected);
+}
+
+fn show_log_error_button(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
+    let count = app.ai_agent.error_logs.len();
+    let label = if count > 0 { format!("LogError ({count})") } else { "LogError".to_string() };
+    let rich = if app.ai_agent.show_error_log {
+        RichText::new(label).color(t.accent).strong()
+    } else if count > 0 {
+        RichText::new(label).color(t.danger).strong()
+    } else {
+        RichText::new(label).color(t.text_dim)
+    };
+    let resp = ui
+        .add(egui::Button::new(rich).small())
+        .on_hover_text("View AI Agent error log and LLM failure reasons (saved in ai_agent_error_log.txt)")
+        .accessible_name("LogError");
+    if resp.clicked() {
+        app.ai_agent.show_error_log = !app.ai_agent.show_error_log;
+    }
+}
+
+/// Compact active-sheet & table-indicator strip so both user and AI share live sheet names and
+/// `Table 1`, `Table 2`, … labels. Clicking a table pill selects that table on the sheet.
+fn show_active_sheet_strip(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
+    let sheet_info = app.session.active().and_then(|d| {
+        let idx = d.wb.active_sheet();
+        d.wb.sheets.get(idx).cloned().map(|sh| (sh.name.clone(), sh))
+    });
+    let Some((sheet_name, sheet_arc)) = sheet_info else {
+        return;
+    };
+    let indicators: Vec<(String, RangeRef, String)> = app
+        .ai_agent
+        .active_sheet_table_indicators(&sheet_arc)
+        .iter()
+        .map(|ind| {
+            let hdrs = if ind.headers.is_empty() { String::new() } else { format!(" · {}", ind.headers.join(", ")) };
+            let tip = format!("{} ({}){} — click to select", ind.display_label, ind.range.a1(), hdrs);
+            (ind.display_label.clone(), ind.range, tip)
+        })
+        .collect();
+
+    ui.add_space(4.0);
+    let mut select_range: Option<RangeRef> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(RichText::new(format!("Sheet: {}", elide_text(&sheet_name, 18))).small().strong().color(t.text_dim))
+            .on_hover_text(format!("Active sheet: {sheet_name}"));
+        if !indicators.is_empty() {
+            ui.label(RichText::new("·").small().color(t.text_dim));
+            for (label, range, tip) in &indicators {
+                let btn = ui.add(egui::Button::new(RichText::new(elide_text(label, 18)).small().color(t.accent)).small()).on_hover_text(tip);
+                if btn.clicked() {
+                    select_range = Some(*range);
+                }
+            }
+            let badge_txt = if app.ai_agent.show_table_badges { "Tags: On" } else { "Tags: Off" };
+            if ui
+                .add(egui::Button::new(RichText::new(badge_txt).small().color(t.text_dim)).frame(false))
+                .on_hover_text("Show or hide Table 1 / Table 2 indicator badges on the grid")
+                .clicked()
+            {
+                app.ai_agent.show_table_badges = !app.ai_agent.show_table_badges;
+            }
+        }
+    });
+    if let Some(range) = select_range {
+        let _ = app.run("selection.set", json!({"range": range.a1()}));
+        app.grid.ensure_visible = true;
+    }
+}
+
+/// Dedicated AI Agent Error Log viewer (`LogError`): lists failed prompts, raw tool/backend errors,
+/// and the LLM's explanation of why each task failed, synced with `ai_agent_error_log.txt`.
+fn show_error_log_view(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Back").on_hover_text("Return to AI Agent chat").clicked() {
+                app.ai_agent.show_error_log = false;
+            }
+            if !app.ai_agent.error_logs.is_empty() && ui.small_button("Clear").on_hover_text("Clear all AI error logs").clicked() {
+                app.ai_agent.clear_error_logs();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if ui.small_button("Open .txt").on_hover_text("Open ai_agent_error_log.txt in your text editor").clicked() {
+                let path = ai_error_log_path();
+                if let Err(err) = open_error_log_file(&path) {
+                    app.ai_agent.notify_error(format!("Could not open error log file: {err}"));
+                }
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("AI Error Log ({})", app.ai_agent.error_logs.len())).font(theme::ui_bold(12.5)).color(t.text));
+            });
+        });
+    });
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let path_str = ai_error_log_path().display().to_string();
+        ui.add(egui::Label::new(RichText::new(elide_text(&path_str, 52)).small().color(t.text_dim)).sense(egui::Sense::click()).wrap())
+            .on_hover_text(format!("Error log file: {path_str} (click to copy path)"))
+            .clicked()
+            .then(|| {
+                ui.ctx().copy_text(path_str);
+                app.ai_agent.pending_toast = Some("Copied error log file path".into());
+            });
+    }
+
+    ui.add_space(4.0);
+    let log_h = ui.available_height().max(120.0);
+    egui::ScrollArea::vertical().id_salt("ai_error_log_scroll").max_height(log_h).auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if app.ai_agent.error_logs.is_empty() {
+            ui.add_space(12.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("No AI errors logged yet. Any failed prompt and the LLM's explanation will be recorded in ai_agent_error_log.txt.")
+                        .font(theme::ui_font(12.0))
+                        .color(t.text_dim),
+                )
+                .wrap(),
+            );
+            return;
+        }
+        for entry in app.ai_agent.error_logs.iter().rev() {
+            egui::Frame::NONE
+                .fill(t.menu_bg)
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .stroke(Stroke::new(1.0, t.danger.gamma_multiply(0.45)))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("{} · {} · {}", entry.timestamp, entry.sheet, elide_text(&entry.backend, 24)))
+                            .small()
+                            .color(t.text_dim),
+                    );
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(RichText::new(format!("Prompt: {}", entry.prompt)).font(theme::ui_bold(11.5)).color(t.text)).wrap());
+                    for step in &entry.failed_steps {
+                        ui.add(egui::Label::new(RichText::new(format!("✕ {step}")).font(theme::ui_font(11.0)).color(t.danger)).wrap());
+                    }
+                    if !entry.reason.trim().is_empty() {
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(format!("Reason: {}", entry.reason.trim())).font(theme::ui_font(11.5)).color(t.text))
+                                .wrap(),
+                        );
+                    }
+                });
+            ui.add_space(6.0);
+        }
+    });
 }
 
 /// Single-line compact model bar shown once connected so the pane feels calm and spacious.
@@ -1277,7 +1656,9 @@ fn show_compact_connected_bar(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
                     if ui.small_button("Setup").on_hover_text("Change backend or model").clicked() {
                         app.ai_agent.mode = app.ai_agent.active_chat_backend;
                         app.ai_agent.config_expanded = true;
+                        app.ai_agent.show_error_log = false;
                     }
+                    show_log_error_button(app, ui, t);
                     if !app.ai_agent.messages.is_empty() && ui.small_button("Clear").on_hover_text("Clear conversation").clicked() {
                         app.ai_agent.messages.clear();
                         app.ai_agent.reset_agy_session();
@@ -1291,15 +1672,15 @@ fn show_compact_connected_bar(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
                         ui.painter().circle_filled(dot_rect.center(), 4.0, t.accent);
                         if connected_modes.len() > 1 {
                             let resp = ui
-                                .add(egui::Button::new(RichText::new(&summary).font(theme::ui_bold(12.0)).color(t.text)).frame(false))
-                                .on_hover_text("Click to switch between connected models");
+                                .add(egui::Button::new(RichText::new(elide_text(&summary, 18)).font(theme::ui_bold(12.0)).color(t.text)).frame(false))
+                                .on_hover_text(format!("{summary} — click to switch connected model"));
                             if resp.clicked()
                                 && let Some(pos) = connected_modes.iter().position(|&m| m == app.ai_agent.active_chat_backend)
                             {
                                 app.ai_agent.active_chat_backend = connected_modes[(pos + 1) % connected_modes.len()];
                             }
                         } else {
-                            ui.label(RichText::new(summary).font(theme::ui_bold(12.0)).color(t.text));
+                            ui.label(RichText::new(elide_text(&summary, 18)).font(theme::ui_bold(12.0)).color(t.text)).on_hover_text(summary);
                         }
                     });
                 });
@@ -1315,6 +1696,7 @@ fn show_setup_drawer(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &T
             if any_connected && ui.small_button("Done").on_hover_text("Collapse setup").clicked() {
                 app.ai_agent.config_expanded = false;
             }
+            show_log_error_button(app, ui, t);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 for (mode, label) in [(AgentMode::Ollama, "Local"), (AgentMode::Api, "API Key"), (AgentMode::Terminal, "Terminal")] {
                     let selected = app.ai_agent.mode == mode;
@@ -2719,11 +3101,383 @@ fn isolated_agent_workspace() -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
+// ============================================================================
+// Persistent AI Agent Error Log (`ai_agent_error_log.txt`) & 2D Table Detector
+// ============================================================================
+
+const ERROR_LOG_SEPARATOR: &str = "============================================================";
+
+fn current_local_timestamp() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        "web".to_string()
+    }
+}
+
+/// Persistent `.txt` path for the AI Agent's dedicated error log.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn ai_error_log_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local").join("share")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("GridCraft").join("ai_agent_error_log.txt")
+}
+
+/// Serialize one AI Agent error entry into a readable `.txt` block.
+pub fn format_error_log_entry_txt(entry: &AiErrorLogEntry) -> String {
+    let mut out = String::new();
+    out.push_str(ERROR_LOG_SEPARATOR);
+    out.push('\n');
+    out.push_str(&format!("Timestamp : {}\n", entry.timestamp.replace('\n', " ")));
+    out.push_str(&format!("Sheet     : {}\n", entry.sheet.replace('\n', " ")));
+    out.push_str(&format!("Backend   : {}\n", entry.backend.replace('\n', " ")));
+    out.push_str(&format!("Prompt    : {}\n", entry.prompt.replace('\n', " ")));
+    out.push_str("Errors    :\n");
+    if entry.failed_steps.is_empty() {
+        out.push_str("  - (unspecified error)\n");
+    } else {
+        for err in &entry.failed_steps {
+            out.push_str(&format!("  - {}\n", err.replace('\n', " ")));
+        }
+    }
+    out.push_str("LLM Reason:\n");
+    let reason = entry.reason.trim();
+    if reason.is_empty() {
+        out.push_str("  (no explanation returned)\n");
+    } else {
+        for line in reason.lines() {
+            out.push_str("  ");
+            out.push_str(line.trim());
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Parse persisted `.txt` blocks back into `AiErrorLogEntry` items for the `LogError` viewer.
+pub fn parse_error_log_txt(content: &str) -> Vec<AiErrorLogEntry> {
+    let mut entries = Vec::new();
+    for raw_block in content.split(ERROR_LOG_SEPARATOR) {
+        let block = raw_block.trim();
+        if block.is_empty() {
+            continue;
+        }
+        let mut timestamp = String::new();
+        let mut sheet = String::new();
+        let mut backend = String::new();
+        let mut prompt = String::new();
+        let mut failed_steps: Vec<String> = Vec::new();
+        let mut reason_lines: Vec<String> = Vec::new();
+        let mut section = "";
+        for line in block.lines() {
+            if let Some(v) = line.strip_prefix("Timestamp :") {
+                timestamp = v.trim().to_string();
+                section = "";
+            } else if let Some(v) = line.strip_prefix("Sheet     :") {
+                sheet = v.trim().to_string();
+                section = "";
+            } else if let Some(v) = line.strip_prefix("Backend   :") {
+                backend = v.trim().to_string();
+                section = "";
+            } else if let Some(v) = line.strip_prefix("Prompt    :") {
+                prompt = v.trim().to_string();
+                section = "";
+            } else if line.starts_with("Errors    :") {
+                section = "errors";
+            } else if line.starts_with("LLM Reason:") {
+                section = "reason";
+            } else if section == "errors" {
+                let item = line.trim().trim_start_matches('-').trim();
+                if !item.is_empty() {
+                    failed_steps.push(item.to_string());
+                }
+            } else if section == "reason" {
+                let item = line.trim();
+                if !item.is_empty() {
+                    reason_lines.push(item.to_string());
+                }
+            }
+        }
+        if !prompt.is_empty() || !failed_steps.is_empty() || !reason_lines.is_empty() {
+            entries.push(AiErrorLogEntry { timestamp, sheet, backend, prompt, failed_steps, reason: reason_lines.join("\n") });
+        }
+    }
+    entries
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn append_error_log_to_file(path: &std::path::Path, entry: &AiErrorLogEntry) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
+    let block = format_error_log_entry_txt(entry);
+    file.write_all(block.as_bytes()).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_error_logs_from_file(path: &std::path::Path) -> Vec<AiErrorLogEntry> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut list = parse_error_log_txt(&raw);
+    if list.len() > 200 {
+        let excess = list.len() - 200;
+        list.drain(..excess);
+    }
+    list
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clear_error_log_file(path: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, "").map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_error_log_file(path: &std::path::Path) -> Result<(), String> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, "GridCraft AI Agent Error Log\n\nNo errors recorded yet.\n").map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let path_str = path.to_string_lossy().to_string();
+        std::process::Command::new("cmd").args(["/C", "start", "", &path_str]).creation_flags(CREATE_NO_WINDOW).spawn().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(path).spawn().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// Detect all distinct tables on `sh` in 2D (separating both vertically stacked AND side-by-side
+/// tables split by blank columns or blank rows) plus formal Excel tables.
+/// Sorted in natural reading order (top-to-bottom, left-to-right) and indexed `Table 1`, `Table 2`, …
+pub(crate) fn detect_sheet_table_indicators(sh: &gridcraft_engine::model::Sheet) -> Vec<SheetTableIndicator> {
+    use std::collections::{HashSet, VecDeque};
+
+    let cell_has_content =
+        |r: u32, c: u32| -> bool { sh.cell(CellRef::new(r, c)).is_some_and(|cell| !cell.value.is_empty() || cell.formula.is_some()) };
+
+    // Raw candidate: `(range, optional_name_or_title, formal_totals, is_formal)`
+    let mut raw_tables: Vec<(RangeRef, Option<String>, bool, bool)> = Vec::new();
+    for ft in &sh.tables {
+        raw_tables.push((ft.range, Some(ft.name.clone()), ft.totals_row, true));
+    }
+    let formal_ranges: Vec<RangeRef> = sh.tables.iter().map(|ft| ft.range).collect();
+    let in_formal = |r: u32, c: u32| formal_ranges.iter().any(|fr| fr.contains(CellRef::new(r, c)));
+
+    // Collect non-empty cells outside formal tables (bounded so huge 100k-cell sheets stay instant).
+    let mut populated: HashSet<(u32, u32)> = HashSet::new();
+    let mut overflow = false;
+    for (at, cell) in sh.cells.iter() {
+        if (!cell.value.is_empty() || cell.formula.is_some()) && !in_formal(at.row, at.col) {
+            populated.insert((at.row, at.col));
+            if populated.len() > 16_000 {
+                overflow = true;
+                break;
+            }
+        }
+    }
+
+    if !overflow && !populated.is_empty() {
+        let mut visited: HashSet<(u32, u32)> = HashSet::with_capacity(populated.len());
+        let mut coords: Vec<(u32, u32)> = populated.iter().copied().collect();
+        coords.sort_unstable();
+        for start in coords {
+            if !visited.insert(start) {
+                continue;
+            }
+            let mut queue = VecDeque::new();
+            queue.push_back(start);
+            let (mut r0, mut r1, mut c0, mut c1) = (start.0, start.0, start.1, start.1);
+            while let Some((r, c)) = queue.pop_front() {
+                r0 = r0.min(r);
+                r1 = r1.max(r);
+                c0 = c0.min(c);
+                c1 = c1.max(c);
+                let neighbors = [r.checked_sub(1).map(|nr| (nr, c)), Some((r + 1, c)), c.checked_sub(1).map(|nc| (r, nc)), Some((r, c + 1))];
+                for nb in neighbors.into_iter().flatten() {
+                    if populated.contains(&nb) && visited.insert(nb) {
+                        queue.push_back(nb);
+                    }
+                }
+            }
+            // Trim leading 1-cell title rows attached directly to the top of a table (e.g. `A3 = "Sales Q1"` above `A4:D15`).
+            let mut title_hint: Option<String> = None;
+            while r0 < r1 {
+                let row_cells: Vec<u32> = (c0..=c1).filter(|&c| cell_has_content(r0, c)).collect();
+                let next_cells = (c0..=c1).filter(|&c| cell_has_content(r0 + 1, c)).count();
+                if row_cells.len() == 1 && next_cells >= 2 {
+                    if title_hint.is_none()
+                        && let Some(cell) = sh.cell(CellRef::new(r0, row_cells[0]))
+                        && let gridcraft_engine::core::Value::Text(s) = &cell.value
+                    {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && trimmed.chars().count() <= 40 {
+                            title_hint = Some(trimmed.to_string());
+                        }
+                    }
+                    r0 += 1;
+                } else {
+                    break;
+                }
+            }
+            // Also check for a standalone heading label 1 row above the table's top-left corner (separated by 0 blank rows or merged banner).
+            if title_hint.is_none()
+                && let Some(above) = r0.checked_sub(1)
+            {
+                let above_non_empty: Vec<u32> = (c0..=c1).filter(|&c| cell_has_content(above, c)).collect();
+                if above_non_empty.len() == 1
+                    && above_non_empty[0] == c0
+                    && let Some(cell) = sh.cell(CellRef::new(above, c0))
+                    && let gridcraft_engine::core::Value::Text(s) = &cell.value
+                {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && trimmed.chars().count() <= 40 {
+                        title_hint = Some(trimmed.to_string());
+                    }
+                }
+            }
+            if c1 > c0 && r1 > r0 {
+                raw_tables.push((RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)), title_hint, false, false));
+            }
+        }
+    } else if overflow && let Some(used) = sh.used_range() {
+        // Fallback for giant >16k-cell sheets: keep fast O(rows) scanning.
+        let mut cur: Option<(u32, u32, u32, u32)> = None;
+        for row in used.start.row..=used.end.row {
+            let mut non_empty = Vec::new();
+            for col in used.start.col..=used.end.col {
+                if !in_formal(row, col) && cell_has_content(row, col) {
+                    non_empty.push(col);
+                }
+            }
+            if non_empty.len() >= 2 {
+                let rc0 = non_empty.first().copied().unwrap_or(used.start.col);
+                let rc1 = non_empty.last().copied().unwrap_or(used.end.col);
+                match &mut cur {
+                    Some((_, r1, c0, c1)) => {
+                        *r1 = row;
+                        *c0 = (*c0).min(rc0);
+                        *c1 = (*c1).max(rc1);
+                    }
+                    None => cur = Some((row, row, rc0, rc1)),
+                }
+            } else if let Some((r0, r1, c0, c1)) = cur.take()
+                && r1 > r0
+            {
+                raw_tables.push((RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)), None, false, false));
+            }
+        }
+        if let Some((r0, r1, c0, c1)) = cur.take()
+            && r1 > r0
+        {
+            raw_tables.push((RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)), None, false, false));
+        }
+    }
+
+    // Natural reading order: top-to-bottom, left-to-right (so side-by-side tables at Row 4 are Table 1, Table 2).
+    raw_tables.sort_by_key(|(r, _, _, _)| (r.start.row, r.start.col, r.end.row, r.end.col));
+
+    raw_tables
+        .into_iter()
+        .enumerate()
+        .map(|(i, (range, title_opt, formal_totals, is_formal))| {
+            let index = i + 1;
+            let mut text_headers = 0usize;
+            let mut non_empty_top = 0usize;
+            let mut headers = Vec::new();
+            for col in range.start.col..=range.end.col {
+                if let Some(cell) = sh.cell(CellRef::new(range.start.row, col)) {
+                    match &cell.value {
+                        gridcraft_engine::core::Value::Text(s) if !s.trim().is_empty() => {
+                            text_headers += 1;
+                            non_empty_top += 1;
+                            headers.push(s.trim().to_string());
+                        }
+                        gridcraft_engine::core::Value::Empty if cell.formula.is_none() => {}
+                        _ => {
+                            non_empty_top += 1;
+                            headers.push(cell.value.display());
+                        }
+                    }
+                }
+            }
+            let has_header = range.height() >= 2 && text_headers > 0 && text_headers * 2 >= non_empty_top;
+            let header_row = has_header.then_some(range.start.row);
+            let data_start_row = if has_header { range.start.row + 1 } else { range.start.row };
+            if !has_header {
+                headers.clear();
+            }
+
+            let mut has_totals = formal_totals;
+            if !has_totals && range.end.row > data_start_row {
+                for col in range.start.col..=range.end.col {
+                    if let Some(cell) = sh.cell(CellRef::new(range.end.row, col))
+                        && let gridcraft_engine::core::Value::Text(s) = &cell.value
+                    {
+                        let low = s.trim().to_ascii_lowercase();
+                        if matches!(low.as_str(), "total" | "subtotal" | "grand total" | "average" | "jumlah")
+                            || low.starts_with("total ")
+                            || low.starts_with("jumlah ")
+                        {
+                            has_totals = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            let totals_row = (has_totals && range.end.row > data_start_row).then_some(range.end.row);
+            let data_end_row = if totals_row.is_some() { range.end.row - 1 } else { range.end.row };
+
+            let base_id = format!("Table {index}");
+            let (name, display_label) = match title_opt {
+                Some(t) if !t.trim().is_empty() && !t.eq_ignore_ascii_case(&base_id) => {
+                    let clean_t = elide_text(&t, 20);
+                    (t, format!("{base_id} · {clean_t}"))
+                }
+                _ => (base_id.clone(), base_id),
+            };
+
+            SheetTableIndicator { index, name, display_label, range, header_row, data_start_row, data_end_row, totals_row, headers, is_formal }
+        })
+        .collect()
+}
+
 fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context) {
     state.sync_active_backend();
     let backend = state.active_chat_backend;
+    let active_sheet_name = state.tracked_active_sheet.as_ref().map(|(_, n)| n.clone()).unwrap_or_else(|| "Sheet1".into());
+    let backend_label = state.active_backend_label(backend);
+    let sheet_events: Vec<String> = std::mem::take(&mut state.pending_sheet_events);
 
+    state.last_user_prompt = prompt.clone();
+    state.last_prompt_sheet = active_sheet_name.clone();
+    state.last_prompt_backend = backend_label.clone();
     state.error_notification = None;
+    state.show_error_log = false;
     state.messages.push(ChatEntry::User(prompt.clone()));
     state.cancel_flag.store(true, Ordering::SeqCst);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -2795,6 +3549,8 @@ fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context
                         full_tool_access,
                         include_command_catalog,
                         allow_ui_tools,
+                        &sheet_events,
+                        &backend_label,
                     );
                 }
                 AgentMode::Ollama => {
@@ -2822,6 +3578,8 @@ fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context
                         full_tool_access,
                         include_command_catalog,
                         allow_ui_tools,
+                        &sheet_events,
+                        &backend_label,
                     );
                 }
                 AgentMode::Terminal => {
@@ -2839,6 +3597,8 @@ fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context
                         full_tool_access,
                         include_command_catalog,
                         allow_ui_tools,
+                        &sheet_events,
+                        &backend_label,
                     );
                 }
             }
@@ -2846,6 +3606,26 @@ fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context
             ctx.request_repaint();
         });
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (
+        prompt,
+        ctx,
+        backend,
+        provider,
+        base_url,
+        api_key,
+        model,
+        cli_agent,
+        custom_cli,
+        cli_model,
+        ollama_base,
+        ollama_model,
+        control_tx,
+        history,
+        active_sheet_name,
+        backend_label,
+        sheet_events,
+    );
 }
 
 // ============================================================================
@@ -2925,6 +3705,32 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
         "ai.deep_clear" => {
             let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
             let range_str = params.get("range").and_then(Value::as_str).unwrap_or("").trim();
+            if let Some(tbl_sel) = params.get("table")
+                && range_str.is_empty()
+                && !all
+            {
+                let resolved = app.session.active().and_then(|d| d.wb.active()).and_then(|sh| resolve_table_selector_on_sheet(sh, tbl_sel));
+                let Some(ind) = resolved else {
+                    let avail = app
+                        .session
+                        .active()
+                        .and_then(|d| d.wb.active())
+                        .map(|sh| {
+                            detect_sheet_table_indicators(sh)
+                                .into_iter()
+                                .map(|t| format!("{} ({})", t.display_label, t.range.a1()))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    return Some(json!({
+                        "ok": false,
+                        "error": format!("table `{tbl_sel}` not found on the active sheet. Available tables: {}", if avail.is_empty() { "none".into() } else { avail })
+                    }));
+                };
+                deep_clear_on_app(app, Some(ind.range));
+                return Some(json!({"ok": true, "result": {"cleared": true, "table": ind.display_label, "range": ind.range.a1()}}));
+            }
             if all || range_str.is_empty() || range_str.eq_ignore_ascii_case("all") {
                 deep_clear_on_app(app, None);
                 return Some(json!({"ok": true, "result": {"cleared": true, "all": true}}));
@@ -2942,6 +3748,11 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
             deep_clear_on_app(app, Some(range));
             Some(json!({"ok": true, "result": {"cleared": true, "range": range_str}}))
         }
+        "ai.workbook_tables" => Some(json!({"ok": true, "result": workbook_tables_json_on_app(app)})),
+        "ai.copy_table" => match copy_tables_on_app(app, params) {
+            Ok(v) => Some(json!({"ok": true, "result": v})),
+            Err(e) => Some(json!({"ok": false, "error": e})),
+        },
         "ai.cleanup_orphaned_charts" => {
             let cleaned = cleanup_orphaned_charts_on_app(app);
             Some(json!({"ok": true, "result": {"cleaned": cleaned}}))
@@ -3022,65 +3833,383 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
     }
 }
 
+/// Match a table selector (`2`, `"Table 2"`, `"T2"`, `"kedua"`, `"Sales"`, or a header keyword)
+/// against the detected `SheetTableIndicator` list on `sh`.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_table_selector_on_sheet(sh: &gridcraft_engine::model::Sheet, selector: &Value) -> Option<SheetTableIndicator> {
+    let tables = detect_sheet_table_indicators(sh);
+    if tables.is_empty() {
+        return None;
+    }
+    if let Some(n) = selector.as_u64() {
+        return tables.into_iter().find(|t| t.index == n as usize);
+    }
+    let raw = selector.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let low = raw.to_ascii_lowercase();
+    // Parse explicit index forms: "2", "Table 2", "Tabel 2", "T2", "#2", "kedua", "second", etc.
+    let ordinal_idx: Option<usize> = match low.as_str() {
+        "first" | "pertama" | "ke-1" | "ke 1" => Some(1),
+        "second" | "kedua" | "ke-2" | "ke 2" => Some(2),
+        "third" | "ketiga" | "ke-3" | "ke 3" => Some(3),
+        "fourth" | "keempat" | "ke-4" | "ke 4" => Some(4),
+        "fifth" | "kelima" | "ke-5" | "ke 5" => Some(5),
+        "last" | "terakhir" => Some(tables.len()),
+        _ => {
+            let stripped = low
+                .trim_start_matches("table")
+                .trim_start_matches("tabel")
+                .trim_start_matches('t')
+                .trim_start_matches('#')
+                .trim_start_matches("ke-")
+                .trim_start_matches("ke ")
+                .trim();
+            stripped.parse::<usize>().ok()
+        }
+    };
+    if let Some(idx) = ordinal_idx
+        && let Some(found) = tables.iter().find(|t| t.index == idx)
+    {
+        return Some(found.clone());
+    }
+    // Exact or substring match against table name, display label, range, or headers.
+    if let Some(found) = tables
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(raw) || t.display_label.eq_ignore_ascii_case(raw) || t.range.a1().eq_ignore_ascii_case(raw))
+    {
+        return Some(found.clone());
+    }
+    tables.into_iter().find(|t| {
+        t.name.to_ascii_lowercase().contains(&low)
+            || t.display_label.to_ascii_lowercase().contains(&low)
+            || t.headers.iter().any(|h| h.to_ascii_lowercase().contains(&low))
+    })
+}
+
+/// Build a full cross-sheet inventory of every sheet and its 2D table indicators (`Table 1`, `Table 2`, …).
+#[cfg(not(target_arch = "wasm32"))]
+fn workbook_tables_json_on_app(app: &SheetApp) -> Value {
+    let Ok(doc) = app.session.doc() else {
+        return json!({"activeSheet": "", "sheets": []});
+    };
+    let active_idx = doc.wb.active_sheet();
+    let active_name = doc.wb.sheet(active_idx).map(|s| s.name.clone()).unwrap_or_default();
+    let mut sheets_out = Vec::with_capacity(doc.wb.sheets.len());
+    for (idx, sh) in doc.wb.sheets.iter().enumerate() {
+        let indicators = detect_sheet_table_indicators(sh);
+        let quoted_sh = gridcraft_engine::formula::quote_sheet(&sh.name);
+        let tables_json: Vec<Value> = indicators
+            .iter()
+            .map(|t| {
+                let data_rows = if t.data_end_row >= t.data_start_row { (t.data_end_row - t.data_start_row + 1) as usize } else { 0 };
+                json!({
+                    "index": t.index,
+                    "id": format!("Table {}", t.index),
+                    "name": t.name,
+                    "displayLabel": t.display_label,
+                    "range": t.range.a1(),
+                    "sheetRange": format!("{quoted_sh}!{}", t.range.a1()),
+                    "headerRow": t.header_row.map(|r| r + 1),
+                    "dataStartRow": t.data_start_row + 1,
+                    "dataEndRow": t.data_end_row + 1,
+                    "dataRows": data_rows,
+                    "totalsRow": t.totals_row.map(|r| r + 1),
+                    "hasTotals": t.totals_row.is_some(),
+                    "headers": t.headers,
+                    "isFormal": t.is_formal,
+                })
+            })
+            .collect();
+        sheets_out.push(json!({
+            "index": idx,
+            "uid": sh.uid.get(),
+            "name": sh.name,
+            "active": idx == active_idx,
+            "usedRange": sh.used_range().map(|r| r.a1()),
+            "tables": tables_json,
+        }));
+    }
+    json!({
+        "workbook": doc.title,
+        "activeSheet": active_name,
+        "activeIndex": active_idx,
+        "sheets": sheets_out,
+    })
+}
+
+/// Copy one or more specific tables (`Table 1`, `Table 2`, … or explicit ranges) from a source sheet
+/// onto a target sheet (default: current active sheet), shifting relative formulas and preserving
+/// cell styles, column widths, row heights, and merges inside one Undo step.
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, String> {
+    let source_sheet_param = params
+        .get("source_sheet")
+        .or_else(|| params.get("from_sheet"))
+        .or_else(|| params.get("sheet"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_sheet_param =
+        params.get("target_sheet").or_else(|| params.get("to_sheet")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let source_range_param =
+        params.get("source_range").or_else(|| params.get("range")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let target_cell_param = params
+        .get("target_cell")
+        .or_else(|| params.get("at"))
+        .or_else(|| params.get("destination"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let side_by_side = params.get("layout").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("side_by_side"));
+
+    // Parse optional sheet prefix from `source_range` (e.g. `Sheet1!F4:H10`).
+    let (range_sheet_prefix, range_body) = source_range_param.map(split_sheet).unwrap_or((None, ""));
+    let explicit_src_sheet = source_sheet_param.or(range_sheet_prefix.as_deref());
+
+    // Phase 1: Inspect workbook & snapshot the selected source table(s).
+    struct CopiedBlock {
+        label: String,
+        src_range: RangeRef,
+        cells: Vec<(u32, u32, gridcraft_engine::model::Cell)>,
+        col_widths: Vec<(u32, f32)>,
+        row_heights: Vec<(u32, f32)>,
+        merges: Vec<RangeRef>,
+    }
+
+    let (src_sheet_name, dst_sheet_idx, dst_sheet_name, start_anchor, blocks) = {
+        let doc = app.session.doc().map_err(|e| e.to_string())?;
+        let wb = &doc.wb;
+        let active_idx = wb.active_sheet();
+
+        let find_sheet_idx = |name: &str| -> Option<usize> {
+            let clean = name.trim().trim_matches('\'');
+            wb.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(clean))
+        };
+
+        let dst_idx = match target_sheet_param {
+            Some(name) => find_sheet_idx(name).ok_or_else(|| format!("target sheet `{name}` not found"))?,
+            None => active_idx,
+        };
+
+        let src_idx = match explicit_src_sheet {
+            Some(name) => find_sheet_idx(name).ok_or_else(|| {
+                let avail: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
+                format!("source sheet `{name}` not found. Available sheets: {}", avail.join(", "))
+            })?,
+            None => {
+                // If copying onto the currently active sheet and it is empty, automatically pick the first other sheet that has tables.
+                let active_empty = wb.sheet(active_idx).and_then(|s| s.used_range()).is_none();
+                if active_empty && dst_idx == active_idx {
+                    wb.sheets
+                        .iter()
+                        .enumerate()
+                        .find(|(i, s)| *i != active_idx && !detect_sheet_table_indicators(s).is_empty())
+                        .map(|(i, _)| i)
+                        .unwrap_or(active_idx)
+                } else {
+                    active_idx
+                }
+            }
+        };
+
+        let src_sh = wb.sheet(src_idx).ok_or_else(|| "source sheet unavailable".to_string())?;
+        let dst_sh = wb.sheet(dst_idx).ok_or_else(|| "target sheet unavailable".to_string())?;
+
+        // Resolve which source ranges to copy: `tables` array, single `table`, explicit `source_range`, or all tables on `src_sh`.
+        let mut selected: Vec<(String, RangeRef)> = Vec::new();
+        if let Some(arr) = params.get("tables").and_then(Value::as_array)
+            && !arr.is_empty()
+        {
+            for item in arr {
+                let ind = resolve_table_selector_on_sheet(src_sh, item).ok_or_else(|| {
+                    let avail = detect_sheet_table_indicators(src_sh)
+                        .into_iter()
+                        .map(|t| format!("{} ({})", t.display_label, t.range.a1()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "table `{item}` not found on sheet `{}`. Available tables: {}",
+                        src_sh.name,
+                        if avail.is_empty() { "none".into() } else { avail }
+                    )
+                })?;
+                selected.push((ind.display_label, ind.range));
+            }
+        } else if let Some(single) = params.get("table") {
+            let ind = resolve_table_selector_on_sheet(src_sh, single).ok_or_else(|| {
+                let avail = detect_sheet_table_indicators(src_sh)
+                    .into_iter()
+                    .map(|t| format!("{} ({})", t.display_label, t.range.a1()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "table `{single}` not found on sheet `{}`. Available tables: {}",
+                    src_sh.name,
+                    if avail.is_empty() { "none".into() } else { avail }
+                )
+            })?;
+            selected.push((ind.display_label, ind.range));
+        } else if !range_body.is_empty() {
+            let r = RangeRef::parse(range_body).ok_or_else(|| format!("invalid source range `{range_body}`"))?;
+            selected.push((r.a1(), r));
+        } else {
+            let all_tbls = detect_sheet_table_indicators(src_sh);
+            if all_tbls.is_empty() {
+                if let Some(used) = src_sh.used_range() {
+                    selected.push((used.a1(), used));
+                } else {
+                    return Err(format!("sheet `{}` is empty; no tables to copy", src_sh.name));
+                }
+            } else {
+                for t in all_tbls {
+                    selected.push((t.display_label, t.range));
+                }
+            }
+        }
+
+        let start_anchor = if let Some(cell_str) = target_cell_param {
+            let (_, body) = split_sheet(cell_str);
+            RangeRef::parse(body).map(|r| r.start).or_else(|| CellRef::parse(body)).ok_or_else(|| format!("invalid target cell `{cell_str}`"))?
+        } else if let Some(dst_used) = dst_sh.used_range() {
+            CellRef::new(dst_used.end.row.saturating_add(2), 0)
+        } else {
+            CellRef::new(0, 0)
+        };
+
+        let mut blocks = Vec::with_capacity(selected.len());
+        for (label, src_range) in selected {
+            let mut cells = Vec::new();
+            for r in src_range.start.row..=src_range.end.row {
+                for c in src_range.start.col..=src_range.end.col {
+                    if let Some(cell) = src_sh.cell(CellRef::new(r, c)) {
+                        cells.push((r - src_range.start.row, c - src_range.start.col, cell.clone()));
+                    }
+                }
+            }
+            let mut col_widths = Vec::new();
+            for c in src_range.start.col..=src_range.end.col {
+                if let Some(sz) = src_sh.cols.get(&c).and_then(|info| info.size) {
+                    col_widths.push((c - src_range.start.col, sz));
+                }
+            }
+            let mut row_heights = Vec::new();
+            for r in src_range.start.row..=src_range.end.row {
+                if let Some(sz) = src_sh.rows.get(&r).and_then(|info| info.size) {
+                    row_heights.push((r - src_range.start.row, sz));
+                }
+            }
+            let merges: Vec<RangeRef> = src_sh
+                .merges
+                .iter()
+                .copied()
+                .filter(|m| {
+                    m.start.row >= src_range.start.row
+                        && m.end.row <= src_range.end.row
+                        && m.start.col >= src_range.start.col
+                        && m.end.col <= src_range.end.col
+                })
+                .collect();
+            blocks.push(CopiedBlock { label, src_range, cells, col_widths, row_heights, merges });
+        }
+
+        (src_sh.name.clone(), dst_idx, dst_sh.name.clone(), start_anchor, blocks)
+    };
+
+    // Phase 2: Write blocks onto target sheet inside one Undo group and recalculate.
+    let group_token = app.session.group_begin("Copy Table").ok();
+    let mut copied_summary = Vec::new();
+    {
+        let doc = app.session.doc_mut().map_err(|e| e.to_string())?;
+        let wb = Arc::make_mut(&mut doc.wb);
+        let Some(dst_sh) = wb.sheet_mut(dst_sheet_idx) else {
+            if let Some(tok) = group_token {
+                let _ = app.session.group_end(tok);
+            }
+            return Err("target sheet unavailable".into());
+        };
+
+        let mut cursor_row = start_anchor.row;
+        let mut cursor_col = start_anchor.col;
+        for blk in &blocks {
+            let dr = i64::from(cursor_row) - i64::from(blk.src_range.start.row);
+            let dc = i64::from(cursor_col) - i64::from(blk.src_range.start.col);
+            for (r_off, c_off, orig_cell) in &blk.cells {
+                let dst_at = CellRef::new(cursor_row + *r_off, cursor_col + *c_off);
+                let mut cell = orig_cell.clone();
+                if let Some(f) = &orig_cell.formula
+                    && (dr != 0 || dc != 0)
+                {
+                    let shifted = gridcraft_engine::formula::parse(&f.text)
+                        .map(|expr| gridcraft_engine::formula::print(&gridcraft_engine::formula::adjust::shift_relative(expr, dr, dc)))
+                        .unwrap_or_else(|_| f.text.clone());
+                    cell.formula = Some(Arc::new(gridcraft_engine::model::Formula::new(&shifted)));
+                    cell.value = gridcraft_engine::core::Value::Empty;
+                }
+                dst_sh.set_cell(dst_at, cell);
+            }
+            for (c_off, sz) in &blk.col_widths {
+                let dst_c = cursor_col + *c_off;
+                let entry = dst_sh.cols.entry(dst_c).or_default();
+                entry.size = Some(entry.size.map_or(*sz, |cur| cur.max(*sz)));
+            }
+            for (r_off, sz) in &blk.row_heights {
+                dst_sh.rows.entry(cursor_row + *r_off).or_default().size = Some(*sz);
+            }
+            for m in &blk.merges {
+                let shifted_m = RangeRef::new(
+                    CellRef::new(cursor_row + (m.start.row - blk.src_range.start.row), cursor_col + (m.start.col - blk.src_range.start.col)),
+                    CellRef::new(cursor_row + (m.end.row - blk.src_range.start.row), cursor_col + (m.end.col - blk.src_range.start.col)),
+                );
+                if !dst_sh.merges.contains(&shifted_m) {
+                    dst_sh.merges.push(shifted_m);
+                }
+            }
+            let dst_range = RangeRef::new(
+                CellRef::new(cursor_row, cursor_col),
+                CellRef::new(cursor_row + blk.src_range.height().saturating_sub(1), cursor_col + blk.src_range.width().saturating_sub(1)),
+            );
+            copied_summary.push(json!({
+                "table": blk.label,
+                "from": format!("{}!{}", gridcraft_engine::formula::quote_sheet(&src_sheet_name), blk.src_range.a1()),
+                "to": format!("{}!{}", gridcraft_engine::formula::quote_sheet(&dst_sheet_name), dst_range.a1()),
+            }));
+            if side_by_side {
+                cursor_col = dst_range.end.col.saturating_add(2);
+            } else {
+                cursor_row = dst_range.end.row.saturating_add(2);
+            }
+        }
+        doc.calc.recalc_all(wb);
+        doc.revision = doc.revision.wrapping_add(1);
+    }
+    if let Some(tok) = group_token {
+        let _ = app.session.group_end(tok);
+    }
+    app.ai_agent.table_indicators_cache = None;
+
+    Ok(json!({
+        "sourceSheet": src_sheet_name,
+        "targetSheet": dst_sheet_name,
+        "copiedCount": copied_summary.len(),
+        "copied": copied_summary,
+    }))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn find_sheet_table_blocks(sh: &gridcraft_engine::model::Sheet) -> Vec<(RangeRef, bool, Option<usize>)> {
-    let Some(used) = sh.used_range() else {
-        return Vec::new();
-    };
-    let mut blocks: Vec<(RangeRef, bool, Option<usize>)> = Vec::new();
-    for (idx, ft) in sh.tables.iter().enumerate() {
-        blocks.push((ft.range, ft.totals_row, Some(idx)));
-    }
-    let formal_ranges: Vec<RangeRef> = blocks.iter().map(|(r, _, _)| *r).collect();
-    let is_row_in_formal = |row: u32| -> bool { formal_ranges.iter().any(|r| row >= r.start.row && row <= r.end.row) };
-
-    let cell_has_content =
-        |r: u32, c: u32| -> bool { sh.cell(CellRef::new(r, c)).is_some_and(|cell| !cell.value.is_empty() || cell.formula.is_some()) };
-
-    let mut cur: Option<(u32, u32, u32, u32)> = None;
-    for row in used.start.row..=used.end.row {
-        if is_row_in_formal(row) {
-            if let Some((r0, r1, c0, c1)) = cur.take()
-                && r1 > r0
-            {
-                blocks.push((RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)), false, None));
-            }
-            continue;
-        }
-        let mut non_empty_cols = Vec::new();
-        for col in used.start.col..=used.end.col {
-            if cell_has_content(row, col) {
-                non_empty_cols.push(col);
-            }
-        }
-        if non_empty_cols.len() >= 2 {
-            let rc0 = non_empty_cols.first().copied().unwrap_or(used.start.col);
-            let rc1 = non_empty_cols.last().copied().unwrap_or(used.end.col);
-            match &mut cur {
-                Some((_, r1, c0, c1)) => {
-                    *r1 = row;
-                    *c0 = (*c0).min(rc0);
-                    *c1 = (*c1).max(rc1);
-                }
-                None => {
-                    cur = Some((row, row, rc0, rc1));
-                }
-            }
-        } else if let Some((r0, r1, c0, c1)) = cur.take()
-            && r1 > r0
-        {
-            blocks.push((RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)), false, None));
-        }
-    }
-    if let Some((r0, r1, c0, c1)) = cur.take()
-        && r1 > r0
-    {
-        blocks.push((RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)), false, None));
-    }
-
+    let indicators = detect_sheet_table_indicators(sh);
+    let mut blocks: Vec<(RangeRef, bool, Option<usize>)> = indicators
+        .into_iter()
+        .map(|ind| {
+            let ft_idx = if ind.is_formal { sh.tables.iter().position(|ft| ft.range == ind.range) } else { None };
+            (ind.range, ind.totals_row.is_some(), ft_idx)
+        })
+        .collect();
     // Sort so formal tables and wider/larger tables come first (Table 1 first, secondary tables after)
     blocks.sort_by_key(|(r, _, ft_idx)| {
-        (std::cmp::Reverse(ft_idx.is_some()), std::cmp::Reverse(r.width() >= 3), std::cmp::Reverse(r.count()), r.start.row)
+        (std::cmp::Reverse(ft_idx.is_some()), std::cmp::Reverse(r.width() >= 3), std::cmp::Reverse(r.count()), r.start.row, r.start.col)
     });
     blocks
 }
@@ -4305,11 +5434,13 @@ fn deep_clear_on_app(app: &mut SheetApp, range_opt: Option<RangeRef>) {
         cleanup_orphaned_charts_on_app(app);
     } else {
         if let Some(sh) = wb.sheet_mut(active_idx) {
+            let uid = sh.uid;
             let name = sh.name.clone();
             let zoom = sh.zoom;
             let show_gridlines = sh.show_gridlines;
             let show_headings = sh.show_headings;
             let mut blank = gridcraft_engine::model::Sheet::new(name);
+            blank.uid = uid;
             blank.zoom = zoom;
             blank.show_gridlines = show_gridlines;
             blank.show_headings = show_headings;
@@ -4481,6 +5612,7 @@ struct SheetSnapshot {
     wb_title: String,
     active_sheet: String,
     all_sheets: Vec<Value>,
+    workbook_tables_digest: String,
     selection: String,
     active_cell: String,
     used_range: Option<RangeRef>,
@@ -4528,11 +5660,50 @@ impl TurnContext {
     }
 }
 
-/// Inspect the live workbook and active sheet to detect all formal Excel tables AND grid cell tables,
+/// Format a compact, crystal-clear cross-sheet inventory of every sheet and its 2D tables (`Table 1`, `Table 2`, …).
+#[cfg(not(target_arch = "wasm32"))]
+fn format_workbook_tables_digest(wb_tables: &Value) -> String {
+    let Some(sheets) = wb_tables.get("sheets").and_then(Value::as_array) else {
+        return String::new();
+    };
+    if sheets.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("=== WORKBOOK SHEETS & TABLE INDICATORS ===\n");
+    for sh in sheets {
+        let name = sh.get("name").and_then(Value::as_str).unwrap_or("Sheet");
+        let active = sh.get("active").and_then(Value::as_bool).unwrap_or(false);
+        let used = sh.get("usedRange").and_then(Value::as_str);
+        let active_tag = if active { " [ACTIVE]" } else { "" };
+        let used_tag = match used {
+            Some(u) => format!("used: {u}"),
+            None => "empty".to_string(),
+        };
+        out.push_str(&format!("- Sheet \"{name}\"{active_tag} ({used_tag})\n"));
+        if let Some(tbls) = sh.get("tables").and_then(Value::as_array) {
+            for t in tbls {
+                let label = t.get("displayLabel").and_then(Value::as_str).unwrap_or("Table");
+                let sheet_range = t.get("sheetRange").and_then(Value::as_str).unwrap_or("");
+                let data_rows = t.get("dataRows").and_then(Value::as_u64).unwrap_or(0);
+                let has_totals = t.get("hasTotals").and_then(Value::as_bool).unwrap_or(false);
+                let hdrs: Vec<&str> =
+                    t.get("headers").and_then(Value::as_array).map(|arr| arr.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                let hdr_txt = if hdrs.is_empty() { String::new() } else { format!(" cols=[{}]", hdrs.join(", ")) };
+                let tot_txt = if has_totals { " + TOTAL" } else { "" };
+                out.push_str(&format!("  * {label} @ {sheet_range} ({data_rows} rows{tot_txt}){hdr_txt}\n"));
+            }
+        }
+    }
+    out
+}
+
+/// Inspect the live workbook and active sheet to detect all formal Excel tables AND 2D grid tables,
 /// classify every column (`Category`, `Numeric`, `Total`, `Rate`, `Id`), and build a coordinate-labelled grid table.
 #[cfg(not(target_arch = "wasm32"))]
 fn detect_sheet_tables(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context) -> Option<SheetSnapshot> {
     let doc_info = call_control(control_tx, ctx, "document.inspect", json!({})).ok()?;
+    let wb_tables = call_control(control_tx, ctx, "ai.workbook_tables", json!({})).ok();
+    let workbook_tables_digest = wb_tables.as_ref().map(format_workbook_tables_digest).unwrap_or_default();
     let wb_title = doc_info.get("title").and_then(Value::as_str).unwrap_or("Workbook").to_string();
     let active_idx = doc_info.get("activeSheet").and_then(Value::as_u64).unwrap_or(0) as usize;
     let selection = doc_info.get("selection").and_then(Value::as_str).unwrap_or("A1").to_string();
@@ -4551,6 +5722,7 @@ fn detect_sheet_tables(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::
             wb_title,
             active_sheet,
             all_sheets,
+            workbook_tables_digest,
             selection,
             active_cell,
             used_range: None,
@@ -4593,9 +5765,28 @@ fn detect_sheet_tables(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::
         }
     };
 
-    // 1. Collect formal tables from `document.inspect`
+    // 1. Prefer true 2D table indicators from `ai.workbook_tables` (correctly separates side-by-side
+    //    AND vertically stacked tables as Table 1, Table 2, …).
     let mut table_specs: Vec<(String, RangeRef, bool)> = Vec::new();
-    if let Some(formal_tables) = active_sh_meta.get("tables").and_then(Value::as_array) {
+    if let Some(sheets) = wb_tables.as_ref().and_then(|v| v.get("sheets")).and_then(Value::as_array)
+        && let Some(active_entry) = sheets.iter().find(|s| s.get("active").and_then(Value::as_bool) == Some(true))
+        && let Some(tbls) = active_entry.get("tables").and_then(Value::as_array)
+    {
+        for t in tbls {
+            let label = t.get("displayLabel").or_else(|| t.get("name")).and_then(Value::as_str).unwrap_or("Table").to_string();
+            let totals = t.get("hasTotals").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(r_str) = t.get("range").and_then(Value::as_str)
+                && let Some(r) = RangeRef::parse(split_sheet(r_str).1)
+            {
+                table_specs.push((label, r, totals));
+            }
+        }
+    }
+
+    // Fallback when `ai.workbook_tables` is unavailable: use formal tables from `document.inspect`.
+    if table_specs.is_empty()
+        && let Some(formal_tables) = active_sh_meta.get("tables").and_then(Value::as_array)
+    {
         for ft in formal_tables {
             let name = ft.get("name").and_then(Value::as_str).unwrap_or("Table").to_string();
             let totals = ft.get("totals").and_then(Value::as_bool).unwrap_or(false);
@@ -4605,55 +5796,6 @@ fn detect_sheet_tables(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::
                 table_specs.push((name, r, totals));
             }
         }
-    }
-
-    // 2. Also auto-detect plain grid cell tables (contiguous blocks of rows having >= 2 non-empty cells)
-    // outside formal tables, so tables created via `write_range` without `create_table` are 100% identified!
-    let formal_ranges: Vec<RangeRef> = table_specs.iter().map(|(_, r, _)| *r).collect();
-    let is_row_in_formal = |row: u32| -> bool { formal_ranges.iter().any(|r| row >= r.start.row && row <= r.end.row) };
-
-    let mut current_block: Option<(u32, u32, u32, u32)> = None;
-    let mut auto_idx = 1usize;
-    for row in used_range.start.row..=used_range.end.row {
-        if is_row_in_formal(row) {
-            if let Some((r0, r1, c0, c1)) = current_block.take()
-                && r1 > r0
-            {
-                table_specs.push((format!("GridTable{auto_idx}"), RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)), false));
-                auto_idx += 1;
-            }
-            continue;
-        }
-        let mut non_empty_cols = Vec::new();
-        for col in used_range.start.col..=used_range.end.col {
-            if !cell_raw(row, col).is_null() && !cell_fmt(row, col).is_empty() {
-                non_empty_cols.push(col);
-            }
-        }
-        if non_empty_cols.len() >= 2 {
-            let row_c0 = non_empty_cols.first().copied().unwrap_or(used_range.start.col);
-            let row_c1 = non_empty_cols.last().copied().unwrap_or(used_range.end.col);
-            match &mut current_block {
-                Some((_, r1, c0, c1)) => {
-                    *r1 = row;
-                    *c0 = (*c0).min(row_c0);
-                    *c1 = (*c1).max(row_c1);
-                }
-                None => {
-                    current_block = Some((row, row, row_c0, row_c1));
-                }
-            }
-        } else if let Some((r0, r1, c0, c1)) = current_block.take()
-            && r1 > r0
-        {
-            table_specs.push((format!("GridTable{auto_idx}"), RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)), false));
-            auto_idx += 1;
-        }
-    }
-    if let Some((r0, r1, c0, c1)) = current_block.take()
-        && r1 > r0
-    {
-        table_specs.push((format!("GridTable{auto_idx}"), RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)), false));
     }
 
     if table_specs.is_empty() {
@@ -4855,6 +5997,7 @@ fn detect_sheet_tables(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::
         wb_title,
         active_sheet,
         all_sheets,
+        workbook_tables_digest,
         selection,
         active_cell,
         used_range: Some(used_range),
@@ -5072,6 +6215,25 @@ fn dashboard_chart_anchor(table: &DetectedTable, chart_index: usize) -> String {
     }
 }
 
+/// Format recent sheet switch / sheet rename notices so both fresh and warm persistent models
+/// immediately know the user moved to another sheet or renamed a sheet.
+#[cfg(not(target_arch = "wasm32"))]
+fn format_sheet_events_banner(sheet_events: &[String], active_sheet: &str) -> String {
+    if sheet_events.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("=== SHEET NAVIGATION & RENAME UPDATES ===\n");
+    for evt in sheet_events {
+        out.push_str("- ");
+        out.push_str(evt);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "Current active sheet is \"{active_sheet}\". Always act on \"{active_sheet}\" unless the user asks to read/copy from another sheet by its current name.\n\n"
+    ));
+    out
+}
+
 /// Format a full workbook & table description from an already-fetched `SheetSnapshot`.
 #[cfg(not(target_arch = "wasm32"))]
 fn format_live_workbook_context(snap: &SheetSnapshot) -> String {
@@ -5082,7 +6244,9 @@ fn format_live_workbook_context(snap: &SheetSnapshot) -> String {
         snap.wb_title, snap.active_sheet, snap.active_cell, snap.selection
     ));
 
-    if snap.all_sheets.len() > 1 {
+    if !snap.workbook_tables_digest.is_empty() {
+        out.push_str(&snap.workbook_tables_digest);
+    } else if snap.all_sheets.len() > 1 {
         let names: Vec<String> = snap
             .all_sheets
             .iter()
@@ -5164,38 +6328,50 @@ fn format_live_workbook_context(snap: &SheetSnapshot) -> String {
     out
 }
 
-/// Build an adaptive workbook digest `(context_text, sheet_is_empty, has_tables)`:
-/// - `compact == true` (SLM / fast local / Terminal mode): crisp schema + 16-row preview (~4x fewer
-///   tokens, avoiding coordinate clutter while giving exact column names and values).
+/// Build an adaptive workbook digest `(context_text, sheet_is_empty, has_tables, active_sheet)`:
+/// - `compact == true` (SLM / fast local / Terminal mode): crisp schema + cross-sheet table
+///   indicators (`Table 1`, `Table 2`, …) + 16-row preview.
 /// - `compact == false` (large cloud models): full table & grid snapshot.
 #[cfg(not(target_arch = "wasm32"))]
-fn build_adaptive_workbook_context(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context, compact: bool) -> (String, bool, bool) {
+fn build_adaptive_workbook_context(
+    control_tx: &Option<Sender<ControlRequest>>,
+    ctx: &egui::Context,
+    compact: bool,
+    sheet_events: &[String],
+) -> (String, bool, bool, String) {
     let Some(snap) = detect_sheet_tables(control_tx, ctx) else {
-        return ("=== LIVE WORKBOOK CONTEXT ===\n(Could not read workbook state)\n".into(), true, false);
+        return ("=== LIVE WORKBOOK CONTEXT ===\n(Could not read workbook state)\n".into(), true, false, "Sheet1".into());
     };
     let is_empty = snap.used_range.is_none();
     let has_tables = !snap.tables.is_empty();
+    let active_name = snap.active_sheet.clone();
+    let events_banner = format_sheet_events_banner(sheet_events, &active_name);
     if !compact {
-        return (format_live_workbook_context(&snap), is_empty, has_tables);
+        let mut full = events_banner;
+        full.push_str(&format_live_workbook_context(&snap));
+        return (full, is_empty, has_tables, active_name);
     }
 
-    let mut out = String::new();
+    let mut out = events_banner;
     out.push_str("=== LIVE GRID & TABLE CONTEXT ===\n");
     out.push_str(&format!("Sheet: \"{}\" | Active Cell: {} | Selection: {}\n", snap.active_sheet, snap.active_cell, snap.selection));
-    if snap.all_sheets.len() > 1 {
+    if !snap.workbook_tables_digest.is_empty() {
+        out.push_str(&snap.workbook_tables_digest);
+    } else if snap.all_sheets.len() > 1 {
         let names: Vec<&str> = snap.all_sheets.iter().filter_map(|s| s.get("name").and_then(Value::as_str)).collect();
         out.push_str(&format!("Sheets: {}\n", names.join(", ")));
     }
     let Some(ur) = snap.used_range else {
         out.push_str("Sheet Status: EMPTY (no data cells yet).\n");
-        return (out, true, false);
+        return (out, true, false, active_name);
     };
     out.push_str(&format!("Used Range: {}\n", ur.a1()));
-    for (ti, t) in snap.tables.iter().take(3).enumerate() {
+    for (ti, t) in snap.tables.iter().take(6).enumerate() {
         let cols: Vec<String> = t.columns.iter().map(|c| format!("{}: \"{}\" ({:?})", c.letter, c.header, c.kind)).collect();
         out.push_str(&format!(
-            "Table #{} ({}) rows {}..{}{} | Columns: {}\n",
+            "Table #{} \"{}\" ({}) rows {}..{}{} | Columns: {}\n",
             ti + 1,
+            t.name,
             t.full_range.a1(),
             t.data_start_row + 1,
             t.data_end_row + 1,
@@ -5211,7 +6387,7 @@ fn build_adaptive_workbook_context(control_tx: &Option<Sender<ControlRequest>>, 
         out.push_str(&preview_lines.join("\n"));
         out.push('\n');
     }
-    (out, false, has_tables)
+    (out, false, has_tables, active_name)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5344,7 +6520,19 @@ fn humanize_tool_start(name: &str, args: &Value) -> String {
             let title = args.get("title").and_then(Value::as_str).unwrap_or("");
             if !title.is_empty() { format!("Creating chart {title}…") } else { "Creating a comparison chart…".into() }
         }
-        "clear_range" => "Clearing data, fills and chart widgets…".into(),
+        "copy_table" | "copy_tables" => {
+            let src = args.get("source_sheet").or_else(|| args.get("sheet")).and_then(Value::as_str).unwrap_or("");
+            if !src.is_empty() { format!("Copying table(s) from {src}…") } else { "Copying table(s)…".into() }
+        }
+        "clear_range" => {
+            if let Some(tbl) = args.get("table") {
+                format!("Clearing table {tbl}…")
+            } else if !r.is_empty() {
+                format!("Clearing {r}…")
+            } else {
+                "Clearing data, fills and chart widgets…".into()
+            }
+        }
         "delete_chart" => "Deleting chart widgets…".into(),
         "evaluate_formula" => "Evaluating the formula…".into(),
         "list_commands" => {
@@ -5447,7 +6635,26 @@ fn humanize_tool_done(name: &str, args: &Value, result: &Value) -> String {
             let at = result.get("at").or_else(|| args.get("at")).and_then(Value::as_str).unwrap_or("");
             if !at.is_empty() { format!("Created {ctype} chart: {title} (at {at})") } else { format!("Created {ctype} chart: {title}") }
         }
-        "clear_range" => "Cleared data, fills, tables and chart widgets".into(),
+        "copy_table" | "copy_tables" => {
+            let count = result.get("copiedCount").and_then(Value::as_u64).unwrap_or(1);
+            let src = result.get("sourceSheet").and_then(Value::as_str).unwrap_or("");
+            let dst = result.get("targetSheet").and_then(Value::as_str).unwrap_or("");
+            if !src.is_empty() && !dst.is_empty() {
+                format!("Copied {count} table(s) from {src} to {dst}")
+            } else {
+                format!("Copied {count} table(s)")
+            }
+        }
+        "clear_range" => {
+            if let Some(tbl) = result.get("table").and_then(Value::as_str) {
+                let rng = result.get("range").and_then(Value::as_str).unwrap_or("");
+                if !rng.is_empty() { format!("Cleared {tbl} ({rng})") } else { format!("Cleared {tbl}") }
+            } else if let Some(rng) = result.get("range").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                format!("Cleared range {rng}")
+            } else {
+                "Cleared data, fills, tables and chart widgets".into()
+            }
+        }
         "delete_chart" => "Deleted chart widgets".into(),
         "evaluate_formula" => "Formula evaluated".into(),
         "list_commands" => "Searched commands".into(),
@@ -6176,6 +7383,7 @@ fn execute_mcp_tool(
                 smart_insert_chart(control_tx, ctx, &normalized, turn_ctx)
             }
         }
+        "copy_table" | "copy_tables" => call_control(control_tx, ctx, "ai.copy_table", args.clone()),
         "clear_range" | "clear" | "clear_all" | "delete_all" => call_control(control_tx, ctx, "ai.deep_clear", args.clone()),
         "delete_chart" => {
             if let Some(cid) = a.get("chart").or_else(|| a.get("id")).and_then(Value::as_u64) {
@@ -6904,8 +8112,8 @@ fn layout_sheet_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Co
         .and_then(Value::as_array)
         .map(|rows| rows.iter().map(|row| row.as_array().cloned().unwrap_or_default()).collect())
         .unwrap_or_default();
-    if values.is_empty() {
-        return Err("the range is empty; write data first".into());
+    if values.is_empty() || values.iter().all(|row| row.iter().all(|c| c.is_null() || c.as_str().is_some_and(|s| s.trim().is_empty()))) {
+        return Err(format!("the range `{range_text}` is empty; write data first or pass an existing table range"));
     }
     let ncols = values.iter().map(Vec::len).max().unwrap_or(1).max((parsed.end.col - parsed.start.col + 1) as usize).max(1);
 
@@ -7027,6 +8235,8 @@ fn run_api_agent_loop(
     full_tool_access: bool,
     include_command_catalog: bool,
     allow_ui_tools: bool,
+    sheet_events: &[String],
+    backend_label: &str,
 ) {
     let last_user_prompt = history.iter().rev().find(|(role, _)| role == "user").map(|(_, content)| content.clone()).unwrap_or_default();
     let mut turn_ctx = TurnContext::new(&last_user_prompt, full_tool_access, allow_ui_tools);
@@ -7054,8 +8264,23 @@ fn run_api_agent_loop(
     let _ = call_control(&control_tx, ctx, "ai.capture_blueprint", json!({}));
 
     let is_slm = crate::ai_tools::is_slm_model(is_local, model);
-    let (live_wb_context, sheet_is_empty, has_tables) = build_adaptive_workbook_context(&control_tx, ctx, is_slm);
+    let (live_wb_context, sheet_is_empty, has_tables, active_sheet_name) = build_adaptive_workbook_context(&control_tx, ctx, is_slm, sheet_events);
     let (_intent, intent_guidance) = crate::ai_tools::analyze_user_intent(&last_user_prompt, sheet_is_empty, has_tables);
+    let log_turn_errors = |errors: &[String], llm_reason: &str| {
+        if errors.is_empty() {
+            return;
+        }
+        let reason_text = sanitize_and_compact_reply(llm_reason);
+        let reason = if reason_text.is_empty() { format_english_error(&errors.join("; ")) } else { reason_text };
+        let _ = tx.send(WorkerEvent::TaskErrorLogged(AiErrorLogEntry {
+            timestamp: current_local_timestamp(),
+            sheet: active_sheet_name.clone(),
+            backend: backend_label.to_string(),
+            prompt: last_user_prompt.clone(),
+            failed_steps: errors.to_vec(),
+            reason,
+        }));
+    };
 
     let local_note = if is_slm {
         "FAST SLM MODE: Use one focused tool call when possible. Omit `range` to target the active table/selection, use column header names for sort/filter, and use `=` formulas for totals/calculations.\n\n"
@@ -7223,9 +8448,14 @@ fn run_api_agent_loop(
                     }
                     if needs_followup && step + 1 < max_steps {
                         messages.push(msg.clone());
+                        let err_hint = if turn_ctx.tool_errors.is_empty() {
+                            "Continue if more work is needed, or reply concisely in plain text."
+                        } else {
+                            "A tool call failed. Retry with corrected parameters if possible; otherwise clearly explain WHY the task failed (never claim a failed step succeeded)."
+                        };
                         messages.push(json!({
                             "role": "user",
-                            "content": format!("Tool results:\n{}\nContinue if more work is needed, or reply concisely in plain text.", result_lines.join("\n"))
+                            "content": format!("Tool results:\n{}\n{err_hint}", result_lines.join("\n"))
                         }));
                         continue;
                     }
@@ -7233,7 +8463,9 @@ fn run_api_agent_loop(
                         ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
                     }
                     if !turn_ctx.tool_errors.is_empty() && turn_ctx.tool_success_count == 0 {
-                        let _ = tx.send(WorkerEvent::Error(turn_ctx.tool_errors.join("; ")));
+                        let summary = turn_ctx.tool_errors.join("; ");
+                        log_turn_errors(&turn_ctx.tool_errors, if clean_text.is_empty() { &summary } else { &clean_text });
+                        let _ = tx.send(WorkerEvent::AssistantReply(if clean_text.is_empty() { format_english_error(&summary) } else { clean_text }));
                         return;
                     }
                     let reply = if !clean_text.is_empty() {
@@ -7243,6 +8475,9 @@ fn run_api_agent_loop(
                     } else {
                         "Done.".into()
                     };
+                    if !turn_ctx.tool_errors.is_empty() {
+                        log_turn_errors(&turn_ctx.tool_errors, &reply);
+                    }
                     let _ = tx.send(WorkerEvent::AssistantReply(reply));
                     return;
                 }
@@ -7250,8 +8485,10 @@ fn run_api_agent_loop(
                 if !turn_ctx.full_tool_access {
                     ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
                 }
-                if !turn_ctx.tool_errors.is_empty() && turn_ctx.tool_success_count == 0 {
-                    let _ = tx.send(WorkerEvent::Error(turn_ctx.tool_errors.join("; ")));
+                if !turn_ctx.tool_errors.is_empty() {
+                    let reply_text = if clean_text.is_empty() { format_english_error(&turn_ctx.tool_errors.join("; ")) } else { clean_text };
+                    log_turn_errors(&turn_ctx.tool_errors, &reply_text);
+                    let _ = tx.send(WorkerEvent::AssistantReply(reply_text));
                     return;
                 }
                 let _ = tx.send(WorkerEvent::AssistantReply(if clean_text.is_empty() { "Done.".into() } else { clean_text }));
@@ -7292,7 +8529,10 @@ fn run_api_agent_loop(
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": call_id,
-                        "content": json!({"error": err}).to_string()
+                        "content": json!({
+                            "error": err,
+                            "instruction": "Retry with valid JSON object arguments, or clearly explain in your final reply why this step failed."
+                        }).to_string()
                     }));
                     let _ = tx.send(WorkerEvent::ToolDone { name: raw_fn_name, summary: format!("Failed: {err}"), is_error: true });
                     ctx.request_repaint();
@@ -7317,8 +8557,16 @@ fn run_api_agent_loop(
                         (s, false, human)
                     }
                     Err(e) => {
-                        turn_ctx.tool_errors.push(e.clone());
-                        (json!({"error": e}).to_string(), true, format!("Failed: {e}"))
+                        turn_ctx.tool_errors.push(format!("{fn_name}: {e}"));
+                        (
+                            json!({
+                                "error": e,
+                                "instruction": "Retry once if fixable; otherwise explain clearly in your final reply WHY this step failed (never claim it succeeded)."
+                            })
+                            .to_string(),
+                            true,
+                            format!("Failed: {e}"),
+                        )
                     }
                 };
 
@@ -7355,8 +8603,10 @@ fn run_api_agent_loop(
                 if !turn_ctx.full_tool_access {
                     ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
                 }
-                if !turn_ctx.tool_errors.is_empty() && turn_ctx.tool_success_count == 0 {
-                    let _ = tx.send(WorkerEvent::Error(turn_ctx.tool_errors.join("; ")));
+                if !turn_ctx.tool_errors.is_empty() {
+                    let reply_text = if clean.is_empty() { format_english_error(&turn_ctx.tool_errors.join("; ")) } else { clean };
+                    log_turn_errors(&turn_ctx.tool_errors, &reply_text);
+                    let _ = tx.send(WorkerEvent::AssistantReply(reply_text));
                     return;
                 }
                 let _ = tx.send(WorkerEvent::AssistantReply(if clean.is_empty() { "Done.".into() } else { clean }));
@@ -7394,8 +8644,16 @@ fn run_api_agent_loop(
                         (s, false, human)
                     }
                     Err(e) => {
-                        turn_ctx.tool_errors.push(e.clone());
-                        (json!({"error": e}).to_string(), true, format!("Failed: {e}"))
+                        turn_ctx.tool_errors.push(format!("{fn_name}: {e}"));
+                        (
+                            json!({
+                                "error": e,
+                                "instruction": "Retry once if fixable; otherwise explain clearly in your final reply WHY this step failed (never claim it succeeded)."
+                            })
+                            .to_string(),
+                            true,
+                            format!("Failed: {e}"),
+                        )
                     }
                 };
                 let _ = tx.send(WorkerEvent::ToolDone { name: fn_name, summary, is_error: is_err });
@@ -7416,6 +8674,9 @@ fn run_api_agent_loop(
 
     // The step budget ran out while the model kept calling tools: close the turn with a message
     // instead of leaving the chat without an answer (the executed commands stay applied).
+    if !turn_ctx.tool_errors.is_empty() {
+        log_turn_errors(&turn_ctx.tool_errors, &format!("Task stopped after reaching the {max_steps} step limit with unresolved tool errors."));
+    }
     if !replied {
         let _ = tx.send(WorkerEvent::AssistantReply(format!(
             "Done — reached the {max_steps} step limit. Commands that succeeded were applied; ask me to continue if more is needed."
@@ -7463,7 +8724,7 @@ fn run_extracted_tool_calls(
                 let _ = tx.send(WorkerEvent::ToolDone { name: name.clone(), summary: human, is_error: false });
             }
             Err(e) => {
-                turn_ctx.tool_errors.push(e.clone());
+                turn_ctx.tool_errors.push(format!("{name}: {e}"));
                 needs_followup = true;
                 results.push(format!("- {name} ERROR: {e}"));
                 let _ = tx.send(WorkerEvent::ToolDone { name: name.clone(), summary: format!("Failed: {e}"), is_error: true });
@@ -7743,6 +9004,63 @@ impl AgyStreamSession {
             }
         }
     }
+
+    /// Send a lightweight text-only diagnostic turn (executes NO tools) so the warm `agy` model
+    /// can explain clearly why a failed tool/task errored.
+    fn send_plain_text_turn(&mut self, prompt: &str, cancel: &AtomicBool) -> Result<String, String> {
+        use std::io::Write;
+        use std::time::Duration;
+
+        let payload = json!({
+            "event": "user",
+            "message": { "content": prompt }
+        });
+        let mut line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+        line.push('\n');
+        if let Err(e) = self.stdin.write_all(line.as_bytes()).and_then(|()| self.stdin.flush()) {
+            self.alive = false;
+            return Err(format!("Warm `agy` stdin write failed: {e}"));
+        }
+
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                self.alive = false;
+                return Err("Task was cancelled.".into());
+            }
+            match self.line_rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(raw_line) => match parse_agy_stream_line(&raw_line) {
+                    Some(AgyStreamEvent::Result { status, response, error }) => {
+                        self.turns_sent += 1;
+                        if !error.is_empty() || status.eq_ignore_ascii_case("ERROR") {
+                            return Err(if error.is_empty() { response } else { error });
+                        }
+                        let (_, clean) = crate::ai_tools::extract_tool_invocations(&response);
+                        return Ok(sanitize_and_compact_reply(&clean));
+                    }
+                    Some(AgyStreamEvent::TextDelta(_)) | Some(AgyStreamEvent::Init) | None => {}
+                },
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.alive = false;
+                    return Err("Warm `agy` stream session disconnected.".into());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_error_explanation_prompt(user_prompt: &str, active_sheet: &str, errors: &[String], succeeded_count: usize) -> String {
+    let err_list = errors.iter().map(|e| format!("- {e}")).collect::<Vec<_>>().join("\n");
+    let partial_note =
+        if succeeded_count > 0 { format!("({succeeded_count} earlier step(s) succeeded, while the step(s) below failed.)\n") } else { String::new() };
+    format!(
+        "A tool error occurred while handling the user's request \"{user_prompt}\" on sheet \"{active_sheet}\".\n\
+         {partial_note}Failed step(s):\n{err_list}\n\
+         Do NOT emit any `<gridcraft_tool>` or `<tool_call>` tags. In 1-3 short plain-text sentences, \
+         clearly describe WHY the task/step failed and what is missing or needs to change for it to succeed. \
+         Never claim the failed step succeeded."
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7842,7 +9160,8 @@ CRITICAL RULES:\n\
 - filter_range: {column:\"<header or letter>\", values:[...], clear?:true}\n\
 - insert_chart: {type:\"column\"|\"bar\"|\"line\"|\"pie\"|\"doughnut\"|\"area\"|\"scatter\", title:\"...\"}\n\
 - format_range: {range?:\"<header|totals|A1:Z9>\", bold?, fillColor?, fontColor?, numberFormat?, horizontalAlign?, borders?}\n\
-- clear_range: {all:true} | execute_command: {command:\"<id>\", params:{...}} | execute_commands: {commands:[...]}\n\n",
+- copy_table: {source_sheet, tables:[2] or table:\"Table 2\", target_cell?:\"A1\"} (copies specific table(s) from another sheet)\n\
+- clear_range: {table?:2, range?, all?:true} | execute_command: {command:\"<id>\", params:{...}} | execute_commands: {commands:[...]}\n\n",
     );
 
     if full_tool_access && include_command_catalog && !catalog.is_empty() {
@@ -7909,6 +9228,8 @@ fn run_cli_agent_turn(
     full_tool_access: bool,
     include_command_catalog: bool,
     allow_ui_tools: bool,
+    sheet_events: &[String],
+    backend_label: &str,
 ) {
     let mut turn_ctx = TurnContext::new(user_prompt, full_tool_access, allow_ui_tools);
 
@@ -7927,10 +9248,24 @@ fn run_cli_agent_turn(
     }
 
     let _ = call_control(&control_tx, ctx, "ai.capture_blueprint", json!({}));
-    let (live_wb_context, sheet_is_empty, has_tables) = build_adaptive_workbook_context(&control_tx, ctx, true);
+    let (live_wb_context, sheet_is_empty, has_tables, active_sheet_name) = build_adaptive_workbook_context(&control_tx, ctx, true, sheet_events);
     let (intent, intent_guidance) = crate::ai_tools::analyze_user_intent(user_prompt, sheet_is_empty, has_tables);
     let catalog = if full_tool_access && include_command_catalog { fetch_command_catalog(&control_tx, ctx) } else { Vec::new() };
     let work_dir = isolated_agent_workspace();
+
+    let emit_error_log = |errors: &[String], llm_reason: &str| {
+        let reason_clean = sanitize_and_compact_reply(llm_reason);
+        let reason = if reason_clean.is_empty() { format_english_error(&errors.join("; ")) } else { reason_clean };
+        let _ = tx.send(WorkerEvent::TaskErrorLogged(AiErrorLogEntry {
+            timestamp: current_local_timestamp(),
+            sheet: active_sheet_name.clone(),
+            backend: backend_label.to_string(),
+            prompt: user_prompt.to_string(),
+            failed_steps: errors.to_vec(),
+            reason: reason.clone(),
+        }));
+        reason
+    };
 
     // Fast path for Antigravity CLI (`agy`): reuse the persistent warm `stream-json` process and
     // execute `<gridcraft_tool>` blocks live as they stream in!
@@ -7998,8 +9333,8 @@ fn run_cli_agent_turn(
                             if !turn_ctx.full_tool_access {
                                 ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
                             }
-                            if !turn_ctx.tool_errors.is_empty() && turn_ctx.tool_success_count == 0 {
-                                if attempt == 1 {
+                            if !turn_ctx.tool_errors.is_empty() {
+                                if turn_ctx.tool_success_count == 0 && attempt == 1 {
                                     let errors = turn_ctx.tool_errors.join("\n");
                                     turn_ctx.tool_errors.clear();
                                     turn_ctx.tool_success_count = 0;
@@ -8008,8 +9343,19 @@ fn run_cli_agent_turn(
                                     );
                                     continue;
                                 }
-                                let _ = tx.send(WorkerEvent::Error(turn_ctx.tool_errors.join("; ")));
-                                return;
+                                // Ask the warm LLM why the failed step(s) errored so both the user
+                                // and `ai_agent_error_log.txt` get an accurate root-cause description.
+                                let diag_prompt = build_error_explanation_prompt(
+                                    user_prompt,
+                                    &active_sheet_name,
+                                    &turn_ctx.tool_errors,
+                                    turn_ctx.tool_success_count,
+                                );
+                                let llm_reason = sess.send_plain_text_turn(&diag_prompt, cancel).unwrap_or_default();
+                                let logged_reason = emit_error_log(&turn_ctx.tool_errors, &llm_reason);
+                                let _ = tx.send(WorkerEvent::AssistantReply(logged_reason));
+                                stream_handled = true;
+                                break;
                             }
                             let final_text = clean_reply.trim();
                             let _ = tx.send(WorkerEvent::AssistantReply(if final_text.is_empty() { "Done.".into() } else { final_text.to_string() }));
@@ -8065,8 +9411,8 @@ fn run_cli_agent_turn(
                 if !turn_ctx.full_tool_access {
                     ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
                 }
-                if !turn_ctx.tool_errors.is_empty() && turn_ctx.tool_success_count == 0 {
-                    if attempt == 1 {
+                if !turn_ctx.tool_errors.is_empty() {
+                    if turn_ctx.tool_success_count == 0 && attempt == 1 {
                         let errors = turn_ctx.tool_errors.join("\n");
                         turn_ctx.tool_errors.clear();
                         turn_ctx.tool_success_count = 0;
@@ -8077,7 +9423,16 @@ fn run_cli_agent_turn(
                         prompt_for_attempt.push('\n');
                         continue;
                     }
-                    let _ = tx.send(WorkerEvent::Error(turn_ctx.tool_errors.join("; ")));
+                    let diag_prompt =
+                        build_error_explanation_prompt(user_prompt, &active_sheet_name, &turn_ctx.tool_errors, turn_ctx.tool_success_count);
+                    let (diag_args, diag_stdin) = cli_agent_args(cli_agent, cli_model, &diag_prompt);
+                    let diag_refs: Vec<&str> = diag_args.iter().map(String::as_str).collect();
+                    let diag_bytes = if diag_stdin { Some(diag_prompt.as_bytes()) } else { None };
+                    let llm_reason = run_process_cancellable_with_stdin(cmd_name, &diag_refs, diag_bytes, work_dir.as_deref(), cancel, false, 0)
+                        .map(|raw| crate::ai_tools::extract_tool_invocations(&raw).1)
+                        .unwrap_or_default();
+                    let logged_reason = emit_error_log(&turn_ctx.tool_errors, &llm_reason);
+                    let _ = tx.send(WorkerEvent::AssistantReply(logged_reason));
                     return;
                 }
                 let final_text = clean_reply.trim();
@@ -9307,5 +10662,173 @@ mod tests {
         assert!(!doc.wb.styles.get(sh.style_id(CellRef::new(10, 1))).font.bold, "Product 11 value must not stay bold");
         assert!(doc.wb.styles.get(sh.style_id(CellRef::new(15, 0))).font.bold, "new TOTAL at row 16 must be bold");
         assert!(doc.wb.styles.get(sh.style_id(CellRef::new(15, 1))).font.bold, "new TOTAL value at row 16 must be bold");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn error_log_persists_to_txt_round_trips_and_toggles_log_error_view() {
+        let tmp_path = std::env::temp_dir().join(format!("gridcraft_ai_errlog_test_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let entry = AiErrorLogEntry {
+            timestamp: "2026-11-24 18:24:10".into(),
+            sheet: "Sheet2".into(),
+            backend: "agy · gemini-4-hydrogen-low".into(),
+            prompt: "Hilangkan table kedua".into(),
+            failed_steps: vec!["layout_sheet: the range `F4:H10` is empty; write data first".into()],
+            reason: "Table 2 was already cleared, so calling layout_sheet on the deleted range failed because no cells remained there.".into(),
+        };
+        assert!(append_error_log_to_file(&tmp_path, &entry).is_ok());
+
+        let raw_txt = std::fs::read_to_string(&tmp_path).unwrap();
+        assert!(raw_txt.contains("Prompt    : Hilangkan table kedua"));
+        assert!(raw_txt.contains("LLM Reason:"));
+        assert!(raw_txt.contains("Table 2 was already cleared"));
+
+        let loaded = load_error_logs_from_file(&tmp_path);
+        assert_eq!(loaded, vec![entry.clone()]);
+
+        assert!(clear_error_log_file(&tmp_path).is_ok());
+        assert!(load_error_logs_from_file(&tmp_path).is_empty());
+        let _ = std::fs::remove_file(&tmp_path);
+
+        // Verify the dedicated `LogError` UI button toggles the error log view inside the AI Agent pane.
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+        app.grid.pane = Some("aiAgent".into());
+        app.ai_agent.error_logs_loaded = true;
+        app.ai_agent.error_logs.push(entry);
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 800.0)).build_ui_state(
+            |ui, app: &mut SheetApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(3);
+        assert!(!h.state().ai_agent.show_error_log);
+        h.state_mut().ai_agent.show_error_log = true;
+        h.run_steps(2);
+        assert!(h.state().ai_agent.show_error_log);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sheet_switch_and_rename_tracking_notifies_ai_agent() {
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+        assert!(app.run("home.insertSheet", json!({"name": "Sheet2"})).is_ok());
+        assert!(app.run("sheet.activate", json!({"sheet": "Sheet1"})).is_ok());
+
+        // Initial sync establishes baseline sheet UIDs & names without emitting spurious events.
+        let wb0 = app.session.active().unwrap().wb.clone();
+        app.ai_agent.sync_sheet_state(&wb0);
+        assert!(app.ai_agent.pending_sheet_events.is_empty());
+
+        // Rename `Sheet1` -> `Penjualan`, then switch active sheet to `Sheet2`.
+        assert!(app.run("sheet.rename", json!({"sheet": "Sheet1", "name": "Penjualan"})).is_ok());
+        let wb1 = app.session.active().unwrap().wb.clone();
+        app.ai_agent.sync_sheet_state(&wb1);
+
+        assert!(app.run("sheet.activate", json!({"sheet": "Sheet2"})).is_ok());
+        let wb2 = app.session.active().unwrap().wb.clone();
+        app.ai_agent.sync_sheet_state(&wb2);
+
+        let banner = format_sheet_events_banner(&app.ai_agent.pending_sheet_events, "Sheet2");
+        assert!(banner.contains("renamed to \"Penjualan\""), "banner must report sheet rename: {banner}");
+        assert!(banner.contains("switched active sheet from \"Penjualan\" to \"Sheet2\""), "banner must report sheet switch: {banner}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn detect_2d_side_by_side_tables_and_copy_only_selected_table_across_sheets() {
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+
+        assert!(app.run("sheet.rename", json!({"sheet": "Sheet1", "name": "Penjualan"})).is_ok());
+        assert!(app.run("home.insertSheet", json!({"name": "Sheet2"})).is_ok());
+        assert!(app.run("sheet.activate", json!({"sheet": "Penjualan"})).is_ok());
+
+        // Table 1 on A4:C7 (blank column D separates it from Table 2 on E4:G7!).
+        assert!(
+            app.run(
+                "range.setValues",
+                json!({
+                    "range": "A4:C7",
+                    "values": [
+                        ["Product", "Qty", "Total"],
+                        ["Laptop", 2, 2000],
+                        ["Mouse", 5, 250],
+                        ["TOTAL", "=SUM(B5:B6)", "=SUM(C5:C6)"]
+                    ]
+                })
+            )
+            .is_ok()
+        );
+        // Table 2 on E4:G7 (side-by-side with Table 1!).
+        assert!(
+            app.run(
+                "range.setValues",
+                json!({
+                    "range": "E4:G7",
+                    "values": [
+                        ["Region", "Units", "Revenue"],
+                        ["North", 10, 5000],
+                        ["South", 8, 4200],
+                        ["TOTAL", "=SUM(F5:F6)", "=SUM(G5:G6)"]
+                    ]
+                })
+            )
+            .is_ok()
+        );
+        assert!(app.run("home.bold", json!({"range": "E7:G7", "on": true})).is_ok());
+
+        // Verify 2D detector separates Table 1 (A4:C7) and Table 2 (E4:G7).
+        {
+            let sh = app.session.doc().unwrap().wb.sheet(0).unwrap();
+            let indicators = detect_sheet_table_indicators(sh);
+            assert_eq!(indicators.len(), 2, "side-by-side tables must be detected separately: {indicators:?}");
+            assert_eq!(indicators[0].index, 1);
+            assert_eq!(indicators[0].range.a1(), "A4:C7");
+            assert_eq!(indicators[1].index, 2);
+            assert_eq!(indicators[1].range.a1(), "E4:G7");
+        }
+
+        // Switch to empty `Sheet2` and verify `ai.workbook_tables` still exposes both tables on `Penjualan`.
+        assert!(app.run("sheet.activate", json!({"sheet": "Sheet2"})).is_ok());
+        let inv = handle_ai_custom_control(&mut app, "ai.workbook_tables", &json!({})).unwrap();
+        let digest = format_workbook_tables_digest(inv.get("result").unwrap());
+        assert!(digest.contains("Sheet \"Penjualan\""));
+        assert!(digest.contains("Table 1 @ Penjualan!A4:C7"));
+        assert!(digest.contains("Table 2 @ Penjualan!E4:G7"));
+        assert!(digest.contains("Sheet \"Sheet2\" [ACTIVE] (empty)"));
+
+        // Copy ONLY Table 2 from `Penjualan` onto active `Sheet2`!
+        let copy_res = handle_ai_custom_control(&mut app, "ai.copy_table", &json!({"source_sheet": "Penjualan", "tables": [2]})).unwrap();
+        assert_eq!(copy_res.get("ok").and_then(Value::as_bool), Some(true));
+
+        let doc = app.session.doc().unwrap();
+        let sh2 = doc.wb.sheet(1).unwrap();
+        assert_eq!(sh2.cell(CellRef::new(0, 0)).unwrap().value.display(), "Region");
+        assert_eq!(sh2.cell(CellRef::new(1, 0)).unwrap().value.display(), "North");
+        // Verify formula shifted cleanly from `=SUM(G5:G6)` -> `=SUM(C2:C3)` and recalculated to 9200!
+        assert_eq!(sh2.cell(CellRef::new(3, 2)).unwrap().value, gridcraft_engine::core::Value::Number(9200.0));
+        assert!(doc.wb.styles.get(sh2.style_id(CellRef::new(3, 2))).font.bold, "copied Table 2 TOTAL style must survive");
+        // Verify Table 1 was NOT copied onto Sheet2.
+        assert_eq!(detect_sheet_table_indicators(sh2).len(), 1);
+
+        // Now switch back to `Penjualan` and delete ONLY Table 2 (`{"table": 2}`) — Table 1 must remain intact!
+        assert!(app.run("sheet.activate", json!({"sheet": "Penjualan"})).is_ok());
+        let clr = handle_ai_custom_control(&mut app, "ai.deep_clear", &json!({"table": 2})).unwrap();
+        assert_eq!(clr.get("ok").and_then(Value::as_bool), Some(true));
+        let sh1 = app.session.doc().unwrap().wb.sheet(0).unwrap();
+        let remaining = detect_sheet_table_indicators(sh1);
+        assert_eq!(remaining.len(), 1, "only Table 1 should remain after clearing Table 2");
+        assert_eq!(remaining[0].range.a1(), "A4:C7");
     }
 }
