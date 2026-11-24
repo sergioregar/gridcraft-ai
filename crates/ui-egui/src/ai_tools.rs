@@ -632,9 +632,12 @@ Discover with list_commands {\"search\":\"sort\"} (no search = whole catalog), d
 {\"command\":\"id\"} for params, run one with execute_command {\"command\":\"id\",\"params\":{...}} (short
 ids work: bold -> home.bold), batch with execute_commands {\"commands\":[...]}, list_functions for the
 514 worksheet functions. ui_control {\"method\":...,\"params\":...} reaches UI-only actions (ui.inspect,
-ui.ribbon, ui.dialog, app.language.*). Commands act on the ACTIVE sheet: pass range/sheet explicitly.
-Always finish table/report work with the layout pass: create_report for a new report, layout_sheet to
-repair an existing range. Never claim a feature is missing before list_commands finds no match.
+ui.ribbon, ui.dialog, app.language.*). Target resolution: tools default to the ACTIVE sheet only for
+local requests; whenever the user refers to another sheet or a recent action ('yang baru disalin/dibuat
+tadi', 'sheet sebelumnya'), resolve the live sheet name from RECENT SESSION ACTION LEDGER & WORKBOOK
+INVENTORY and pass `sheet` (or `'Sheet'!Range`) + optional `table` explicitly! Always finish table/report
+work with the layout pass: create_report for a new report, layout_sheet to repair an existing range.
+Never claim a feature is missing before list_commands finds no match.
 ";
 
 /// Prompt-ready recipes, condensed to keep the prompt light. Every example is a command this build
@@ -795,11 +798,12 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "write_range",
-                "description": "Write a 2-D array of values/formulas starting at the top-left cell of `range` (e.g. 'A1'). Strings starting with '=' are formulas.",
+                "description": "Write a 2-D array of values/formulas starting at the top-left cell of `range` (e.g. 'A1' or 'Sheet2!A1'). Strings starting with '=' are formulas.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "range": {"type": "string", "description": "Top-left cell or range, e.g. 'A1'"},
+                        "sheet": {"type": "string", "description": "Target worksheet name when acting on a non-active sheet"},
                         "values": {
                             "type": "array",
                             "description": "2-D array of rows",
@@ -819,6 +823,7 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
                     "type": "object",
                     "properties": {
                         "cell": {"type": "string", "description": "Cell address, e.g. 'B2'"},
+                        "sheet": {"type": "string", "description": "Target worksheet name when acting on a non-active sheet"},
                         "input": {"type": ["string", "number", "boolean"], "description": "Value or =formula"}
                     },
                     "required": ["cell", "input"]
@@ -832,7 +837,10 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
                 "description": "Read full details of one cell (value, formula, display text, style).",
                 "parameters": {
                     "type": "object",
-                    "properties": {"cell": {"type": "string"}},
+                    "properties": {
+                        "cell": {"type": "string"},
+                        "sheet": {"type": "string", "description": "Target worksheet name when reading a non-active sheet"}
+                    },
                     "required": ["cell"]
                 }
             }
@@ -841,11 +849,13 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "format_range",
-                "description": "Common formatting in one call: bold, italic, underline, strikethrough, fontName, fontSize, fontColor ('#RRGGBB'), fillColor ('#RRGGBB'), numberFormat ('Currency', '#,##0', '0%'), horizontalAlign ('left'|'center'|'right'|'justify'), verticalAlign ('top'|'middle'|'bottom'), wrapText, shrinkToFit, indent, orientation, cellStyle, lockCell, borders. Omit `range` to target the active table/selection, or pass 'header' / 'totals' / 'table' / A1 range.",
+                "description": "Common formatting in one call: bold, italic, underline, strikethrough, fontName, fontSize, fontColor ('#RRGGBB'), fillColor ('#RRGGBB'), numberFormat ('Currency', '#,##0', '0%'), horizontalAlign ('left'|'center'|'right'|'justify'), verticalAlign ('top'|'middle'|'bottom'), wrapText, shrinkToFit, indent, orientation, cellStyle, lockCell, borders. Omit `range` to target the active table/selection (or pass 'header' / 'totals' / 'table' / A1 range), and pass `sheet`/`table` when targeting another sheet or specific table.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "range": {"type": "string", "description": "Optional A1 range, or 'header' | 'totals' | 'table' (default: active selection or table)"},
+                        "range": {"type": "string", "description": "Optional A1 range, or 'header' | 'totals' | 'table' (default: selection or targeted table)"},
+                        "sheet": {"type": "string", "description": "Target worksheet name when acting on a non-active sheet"},
+                        "table": {"description": "Optional table selector on the target sheet (index, name, title, color, or provenance like 'copied'/'merged')"},
                         "bold": {"type": "boolean"},
                         "italic": {"type": "boolean"},
                         "underline": {"type": "boolean"},
@@ -872,13 +882,15 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "create_table",
-                "description": "Format a data block as a styled Excel table with headers and filter dropdowns. Omit `range` to convert the active table/used range automatically.",
+                "description": "Format a data block as a styled Excel table (or restyle an existing table!). Omit `range` to auto-detect the target table, pass `sheet`/`table` to target a non-active sheet, and set `style` (`TableStyleMedium1` slate, `TableStyleMedium2` blue, `TableStyleMedium3` orange, `TableStyleMedium4` forest green, `TableStyleMedium5` cyan, `TableStyleMedium6` purple, `TableStyleMedium7` lime green, `TableStyleLight9..14`, `TableStyleDark1..11`).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "range": {"type": "string", "description": "Optional A1 range (omit to auto-detect active data block)"},
+                        "range": {"type": "string", "description": "Optional A1 range (omit to auto-detect target table/data block)"},
+                        "sheet": {"type": "string", "description": "Target worksheet name when acting on a non-active sheet"},
+                        "table": {"description": "Optional table selector on the target sheet (index, name, title, color, or 'copied'/'merged')"},
                         "name": {"type": "string"},
-                        "style": {"type": "string"},
+                        "style": {"type": "string", "description": "TableStyleLight1..21 / TableStyleMedium1..28 / TableStyleDark1..11 (or omit to cycle to a fresh style when restyling)"},
                         "header": {"type": "boolean"}
                     }
                 }
@@ -888,11 +900,13 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "insert_chart",
-                "description": "Insert a chart from the active table or an A1 range. Omit `range` to bind automatically to the active table's category and numeric columns. Types: column, bar, line, pie, doughnut, area, scatter, bubble, radar, combo, histogram, waterfall, funnel, treemap, sunburst, boxWhisker, stock.",
+                "description": "Insert a chart from a table or A1 range. Omit `range` to bind automatically to the target table's category and numeric columns; pass `sheet`/`table` when charting a non-active sheet. Types: column, bar, line, pie, doughnut, area, scatter, bubble, radar, combo, histogram, waterfall, funnel, treemap, sunburst, boxWhisker, stock.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "range": {"type": "string", "description": "Optional source A1 range; omit to auto-bind the active table"},
+                        "range": {"type": "string", "description": "Optional source A1 range; omit to auto-bind the target table"},
+                        "sheet": {"type": "string", "description": "Target worksheet name when acting on a non-active sheet"},
+                        "table": {"description": "Optional table selector on the target sheet"},
                         "type": {"type": "string", "description": "Chart type: column, bar, line, pie, doughnut, area, scatter, bubble, radar, combo, histogram, waterfall, funnel, treemap, sunburst, boxWhisker, stock"},
                         "subtype": {"type": "string", "description": "Optional subtype: clustered, stacked, stacked100, markers"},
                         "title": {"type": "string", "description": "Descriptive chart title"},
@@ -908,13 +922,14 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "clear_range",
-                "description": "Delete cell contents, backgrounds, formal tables, conditional formats, sparklines and chart widgets. Pass `table` (e.g. 2 or \"Table 2\") to remove one specific table, `range` for one area, or `all: true` for the entire active sheet.",
+                "description": "Delete cell contents, backgrounds, formal tables, conditional formats, sparklines and chart widgets. Pass `table` (e.g. 2 or \"Table 2\") to remove one specific table, `range` for one area, or `all: true` for the whole sheet; pass `sheet` when targeting a non-active sheet.",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "sheet": {"type": "string", "description": "Target worksheet name when clearing on a non-active sheet"},
                         "table": {"description": "Optional table indicator (e.g. 2 or \"Table 2\") to delete only that table"},
                         "range": {"type": "string", "description": "A1 range to clear"},
-                        "all": {"type": "boolean", "description": "True clears the entire active sheet"}
+                        "all": {"type": "boolean", "description": "True clears the entire target sheet"}
                     }
                 }
             }
@@ -923,10 +938,11 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "delete_chart",
-                "description": "Delete one chart widget (chart=id) or all chart widgets on the active sheet (all=true).",
+                "description": "Delete one chart widget (chart=id) or all chart widgets on the target sheet (all=true).",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "sheet": {"type": "string", "description": "Target worksheet name when acting on a non-active sheet"},
                         "chart": {"type": "integer", "description": "Chart id; omit with all=true to delete every chart"},
                         "all": {"type": "boolean"}
                     }
@@ -942,7 +958,8 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
                     "type": "object",
                     "properties": {
                         "formula": {"type": "string"},
-                        "cell": {"type": "string"}
+                        "cell": {"type": "string"},
+                        "sheet": {"type": "string", "description": "Optional worksheet context"}
                     },
                     "required": ["formula"]
                 }
@@ -1070,11 +1087,13 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "sort_range",
-                "description": "Sort a table or range by column header name or letter: {column:'Total',order:'desc'} or {keys:[{column:'B',order:'desc'}]}. Omit `range` to sort the active table.",
+                "description": "Sort a table or range by column header name or letter: {column:'Total',order:'desc'} or {keys:[{column:'B',order:'desc'}]}. Omit `range` to sort the primary table on the active or named `sheet`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "range": {"type": "string", "description": "Optional A1 range; omit to sort the active table"},
+                        "range": {"type": "string", "description": "Optional A1 range; omit to sort the target table"},
+                        "sheet": {"type": "string", "description": "Target worksheet name when sorting a non-active sheet"},
+                        "table": {"description": "Optional table selector on the target sheet"},
                         "column": {"type": "string", "description": "Column header name (e.g. 'Total', 'Price') or column letter ('C')"},
                         "order": {"type": "string", "enum": ["asc", "desc"]},
                         "keys": {"type": "array", "items": {"type": "object"}},
@@ -1087,11 +1106,13 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "filter_range",
-                "description": "Filter the active table or range by column header name or letter: pass `values` (allowed strings), `clear:true` (show all), or `top` (top N).",
+                "description": "Filter a table or range by column header name or letter: pass `values` (allowed strings), `clear:true` (show all), or `top` (top N). Pass `sheet`/`table` when filtering a non-active sheet.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "range": {"type": "string", "description": "Optional A1 range; omit for active table"},
+                        "range": {"type": "string", "description": "Optional A1 range; omit for target table"},
+                        "sheet": {"type": "string", "description": "Target worksheet name when acting on a non-active sheet"},
+                        "table": {"description": "Optional table selector on the target sheet"},
                         "column": {"type": "string", "description": "Column header name or letter"},
                         "values": {"type": "array", "items": {"type": "string"}, "description": "Exact values to keep visible"},
                         "top": {"type": "integer", "description": "Show top N items"},
@@ -1120,10 +1141,11 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "create_report",
-                "description": "Build and lay out a clean neutral table/report from scratch in one FINAL LAYOUT PASS: merged left title/subtitle (no border) with one blank 10pt spacer before the header, formatted-width columns (no ###, no clipped labels), bold header with a clean thin subtle rule, section headings, indented line items, subtle subtotal/grand total rules (no heavy black bars), number formats without forced colours, and print fit-to-one-page (sticky header/freeze_header is OFF by default unless asked). Use this for any 'make a report/statement/list' request instead of writing cells one by one. Rows are arrays whose first cell is the label; label-only rows are section headings and rows labelled TOTAL/Subtotal/Gross/Net/Operating income/Income before tax/Income tax/Profit/Loss are totals (the bottom-most is the grand total).",
+                "description": "Build and lay out a clean neutral table/report from scratch in one FINAL LAYOUT PASS: merged left title/subtitle (no border) with one blank 10pt spacer before the header, formatted-width columns (no ###, no clipped labels), bold header with a clean thin subtle rule, section headings, indented line items, subtle subtotal/grand total rules (no heavy black bars), number formats without forced colours, and print fit-to-one-page (sticky header/freeze_header is OFF by default unless asked). Pass `sheet` to build the report on another sheet without losing the user's current view. Rows are arrays whose first cell is the label; label-only rows are section headings and rows labelled TOTAL/Subtotal/Gross/Net/Operating income/Income before tax/Income tax/Profit/Loss are totals (the bottom-most is the grand total).",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "sheet": {"type": "string", "description": "Optional target worksheet name (default: active sheet)"},
                         "title": {"type": "string", "description": "Report title, merged across all columns on row 1"},
                         "subtitle": {"type": "string", "description": "Optional italic subtitle on row 2"},
                         "headers": {"type": "array", "items": {"type": "string"}, "description": "Header row, e.g. [\"Product\",\"Category\",\"Qty\",\"Price\",\"Total\"]"},
@@ -1148,7 +1170,9 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "range": {"type": "string", "description": "A1 range to lay out; defaults to each detected table on the active sheet"},
+                        "sheet": {"type": "string", "description": "Optional target worksheet name (default: active sheet)"},
+                        "table": {"description": "Optional table selector on the target sheet"},
+                        "range": {"type": "string", "description": "A1 range to lay out; defaults to each detected table on the target sheet"},
                         "header_row": {"type": "integer", "description": "1-based header row (auto-detected when omitted)"},
                         "freeze_header": {"type": "boolean", "description": "Freeze the header row (sticky header; default false — only set true if asked)"}
                     }
@@ -1166,6 +1190,7 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
                         "type": "object",
                         "properties": {
                             "action": {"type": "string", "enum": actions, "description": "Action to perform"},
+                            "sheet": {"type": "string", "description": "Optional target worksheet name when acting on a non-active sheet"},
                             "params": {"type": "object", "description": "Action parameters (may also be passed flat beside `action`)"}
                         },
                         "required": ["action"]
@@ -1186,7 +1211,7 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             ("find_replace", "Search & navigate: find, replace, go_to (cell/range/name), go_to_special (blanks/formulas/errors/constants/...)."),
             (
                 "manage_table",
-                "Excel table operations: format_as_table, rename, resize, style, total_row, total_function, header_row, banded_rows/columns, first/last_column, remove_duplicates, convert_to_range, insert_slicer, summarize_pivot.",
+                "Excel table operations: format_as_table/style (TableStyleLight1..21 / TableStyleMedium1..28 / TableStyleDark1..11; omit style to cycle to a distinct style), rename, resize, total_row, total_function, header_row, banded_rows/columns, first/last_column, remove_duplicates, convert_to_range, insert_slicer, summarize_pivot.",
             ),
             (
                 "manage_chart",
@@ -1244,6 +1269,7 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "sheet": {"type": "string", "description": "Optional target worksheet name"},
                         "range": {"type": "string", "description": "Source data range, e.g. 'B2:M2'"},
                         "location": {"type": "string", "description": "Target cell(s), e.g. 'N2'"},
                         "type": {"type": "string", "enum": ["line", "column", "winLoss"]},
@@ -1436,6 +1462,7 @@ pub(crate) fn openai_tools_slm() -> Value {
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "sheet": {"type": "string"},
                         "title": {"type": "string"},
                         "subtitle": {"type": "string"},
                         "headers": {"type": "array", "items": {"type": "string"}},
@@ -1450,10 +1477,10 @@ pub(crate) fn openai_tools_slm() -> Value {
             "type": "function",
             "function": {
                 "name": "layout_sheet",
-                "description": "Auto-fit column widths (fix ###), row heights, alignment, number formats, and clean borders on existing data. Omit `range` for used range.",
+                "description": "Auto-fit column widths (fix ###), row heights, alignment, number formats, and clean borders on existing data. Pass `sheet`/`table` when targeting another sheet.",
                 "parameters": {
                     "type": "object",
-                    "properties": {"range": {"type": "string"}}
+                    "properties": {"sheet": {"type": "string"}, "table": {}, "range": {"type": "string"}}
                 }
             }
         },
@@ -1465,6 +1492,7 @@ pub(crate) fn openai_tools_slm() -> Value {
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "sheet": {"type": "string"},
                         "range": {"type": "string"},
                         "values": {"type": "array", "items": {"type": "array", "items": {"type": ["string", "number", "boolean", "null"]}}}
                     },
@@ -1476,10 +1504,11 @@ pub(crate) fn openai_tools_slm() -> Value {
             "type": "function",
             "function": {
                 "name": "read_range",
-                "description": "Read sheet values (omit `range` to read used range).",
+                "description": "Read sheet values (pass `sheet` for another sheet; omit `range` for used range).",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "sheet": {"type": "string"},
                         "range": {"type": "string"},
                         "formulas": {"type": "boolean"}
                     }
@@ -1490,10 +1519,12 @@ pub(crate) fn openai_tools_slm() -> Value {
             "type": "function",
             "function": {
                 "name": "format_range",
-                "description": "Format cells (omit `range` for active table/selection, or pass 'header' / 'totals' / A1 range).",
+                "description": "Format cells (pass `sheet`/`table` for another sheet, or 'header'/'totals'/A1 range).",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "sheet": {"type": "string"},
+                        "table": {},
                         "range": {"type": "string"},
                         "bold": {"type": "boolean"},
                         "italic": {"type": "boolean"},
@@ -1510,10 +1541,12 @@ pub(crate) fn openai_tools_slm() -> Value {
             "type": "function",
             "function": {
                 "name": "create_table",
-                "description": "Convert data into an official Excel table with filter buttons (omit `range` for active table).",
+                "description": "Convert data into a styled Excel table or restyle an existing table (`sheet`, `table`, `style`).",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "sheet": {"type": "string"},
+                        "table": {},
                         "range": {"type": "string"},
                         "style": {"type": "string"}
                     }
@@ -1524,10 +1557,12 @@ pub(crate) fn openai_tools_slm() -> Value {
             "type": "function",
             "function": {
                 "name": "insert_chart",
-                "description": "Insert a chart (column, bar, line, pie, doughnut, area, scatter). Omit `range` to auto-bind the active table.",
+                "description": "Insert a chart (column, bar, line, pie, doughnut, area, scatter). Pass `sheet`/`table` or omit `range` to auto-bind.",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "sheet": {"type": "string"},
+                        "table": {},
                         "type": {"type": "string", "enum": ["column", "bar", "line", "pie", "doughnut", "area", "scatter"]},
                         "title": {"type": "string"},
                         "range": {"type": "string"},
@@ -1541,10 +1576,12 @@ pub(crate) fn openai_tools_slm() -> Value {
             "type": "function",
             "function": {
                 "name": "sort_range",
-                "description": "Sort active table by column header name or letter (`asc` or `desc`). Omit `range` for active table.",
+                "description": "Sort a table by column header name or letter (`asc` or `desc`). Pass `sheet`/`table` if not on the active sheet.",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "sheet": {"type": "string"},
+                        "table": {},
                         "column": {"type": "string"},
                         "order": {"type": "string", "enum": ["asc", "desc"]},
                         "range": {"type": "string"}
@@ -1557,10 +1594,12 @@ pub(crate) fn openai_tools_slm() -> Value {
             "type": "function",
             "function": {
                 "name": "filter_range",
-                "description": "Filter active table by column header name or letter (`values` array, or `clear:true`).",
+                "description": "Filter a table by column header name or letter (`values` array, or `clear:true`). Pass `sheet`/`table` for another sheet.",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "sheet": {"type": "string"},
+                        "table": {},
                         "column": {"type": "string"},
                         "values": {"type": "array", "items": {"type": "string"}},
                         "clear": {"type": "boolean"}
@@ -1589,10 +1628,11 @@ pub(crate) fn openai_tools_slm() -> Value {
             "type": "function",
             "function": {
                 "name": "clear_range",
-                "description": "Clear one table (`table: 2`), a range (`range`), or the whole active sheet (`all: true`).",
+                "description": "Clear one table (`table: 2`), a range (`range`), or a whole sheet (`all: true`). Pass `sheet` for another sheet.",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "sheet": {"type": "string"},
                         "table": {},
                         "range": {"type": "string"},
                         "all": {"type": "boolean"}
@@ -1793,22 +1833,88 @@ pub(crate) fn analyze_user_intent(prompt: &str, sheet_is_empty: bool, has_tables
     }
 
     if has_any(&["hapus semua", "bersihkan semua", "kosongkan sheet", "clear all", "delete all", "wipe sheet", "reset sheet"]) {
-        return (UserIntent::ClearSheet, "INTENT: Clear sheet. Call `clear_range` with `{\"all\": true}`.");
+        return (UserIntent::ClearSheet, "INTENT: Clear sheet. Verify WHICH sheet the user means from RECENT SESSION ACTION LEDGER / WORKBOOK INVENTORY and call `clear_range` with `{\"all\": true}` (plus `sheet` if not the active sheet).");
     }
 
-    if has_any(&["salin", "copy", "duplikat", "duplicate", "ambil data", "pindahkan tabel", "pindahkan table"]) {
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let has_word = |w: &str| words.contains(&w);
+
+    let refers_to_previous_work = has_any(&[
+        "tadi",
+        "barusan",
+        "sebelumnya",
+        "yang baru disalin",
+        "yang disalin",
+        "baru disalin",
+        "baru dicopy",
+        "yang dicopy",
+        "just copied",
+        "just created",
+        "previous sheet",
+        "sheet sebelah",
+    ]);
+
+    let has_style_or_edit_verb = has_any(&[
+        "ganti",
+        "ubah",
+        "edit",
+        "modifikasi",
+        "style",
+        "tema",
+        "theme",
+        "warna",
+        "color",
+        "format",
+        "hapus",
+        "delete",
+        "remove",
+        "urut",
+        "sort",
+        "saring",
+        "filter",
+        "rapikan",
+        "tidy",
+        "grafik",
+        "chart",
+        "diagram",
+        "visual",
+        "tambah baris",
+        "tambah kolom",
+        "rename",
+        "ganti nama",
+    ]);
+
+    let is_copy_imperative = (has_word("salin")
+        || has_word("salinkan")
+        || has_word("copy")
+        || has_word("copykan")
+        || has_word("duplicate")
+        || has_word("duplikat")
+        || has_any(&["ambil data", "pindahkan tabel", "pindahkan table"]))
+        && !(has_any(&["disalin", "dicopy", "copied", "salinan"]) && has_style_or_edit_verb);
+
+    if is_copy_imperative {
         return (
             UserIntent::GeneralWorkOrder,
-            "INTENT: Copy specific table(s) between sheets. Inspect WORKBOOK SHEETS & TABLE INDICATORS and call `copy_table` with `source_sheet` and `tables` (e.g. [2] or [1, 3]) or `source_range`.",
+            "INTENT: Copy table(s) between sheets (create new sheet first with `manage_sheets` if asked). Inspect RECENT SESSION ACTION LEDGER & WORKBOOK INVENTORY and call `copy_table` with `source_sheet`, `tables` (or `table` / `source_range`), and `target_sheet`.",
+        );
+    }
+
+    if has_any(&["ganti style", "ubah style", "table style", "gaya tabel", "format as table", "warnai tabel", "ganti warna tabel"])
+        || (has_any(&["style", "warna", "color"]) && has_any(&["table", "tabel"]))
+    {
+        return (
+            UserIntent::GeneralWorkOrder,
+            "INTENT: Style/restyle a table. First resolve WHICH sheet and table the user means from RECENT SESSION ACTION LEDGER and WORKBOOK INVENTORY (for 'yang baru disalin/dibuat tadi', target that destination sheet — even if the user switched back to Sheet1!). Call `create_table` or `manage_table` (`action: 'style'`, or `format_range`) with explicit `sheet` and `table` (or `range`).",
         );
     }
 
     if has_any(&["rapikan", "berantakan", "###", "terpotong", "kepotong", "autofit", "tidy", "cramped", "clean layout", "fix width", "lebar kolom"])
-        && !sheet_is_empty
+        && (!sheet_is_empty || refers_to_previous_work)
     {
         return (
             UserIntent::TidyLayout,
-            "INTENT: Tidy/repair layout. Call `layout_sheet` with `{}` (no hardcoded range needed; it auto-detects the used range).",
+            "INTENT: Tidy/repair layout. Call `layout_sheet` — pass `sheet` (and optional `table`/`range`) if targeting a table on another sheet from RECENT SESSION ACTION LEDGER, else `{}` for the active sheet.",
         );
     }
 
@@ -1831,7 +1937,11 @@ pub(crate) fn analyze_user_intent(prompt: &str, sheet_is_empty: bool, has_tables
         "anggaran",
         "budget",
     ]);
-    if sheet_is_empty && (build_words || has_any(&["tabel", "table", "penjualan", "sales", "keuangan", "inventory", "stok", "pengeluaran"])) {
+    if sheet_is_empty
+        && !refers_to_previous_work
+        && !has_style_or_edit_verb
+        && (build_words || has_any(&["tabel", "table", "penjualan", "sales", "keuangan", "inventory", "stok", "pengeluaran"]))
+    {
         return (
             UserIntent::BuildReportOrData,
             "INTENT: Empty sheet — build complete report/table in ONE call via `create_report` {title, headers, rows}. Include 8-12 realistic rows, `=` formulas (e.g. \"=B{row}*C{row}\"), and a final TOTAL row with \"=SUM(...)\". Do NOT set freeze_header unless asked. Add `chart` only if requested.",
@@ -1839,25 +1949,27 @@ pub(crate) fn analyze_user_intent(prompt: &str, sheet_is_empty: bool, has_tables
     }
 
     if has_any(&["urutkan", "urut", "sort", "terbesar", "terkecil", "tertinggi", "terendah", "termahal", "termurah", "highest", "lowest", "ranking"])
-        && !sheet_is_empty
+        && (!sheet_is_empty || refers_to_previous_work)
     {
         return (
             UserIntent::SortData,
-            "INTENT: Sort active data. Call `sort_range` with `column` (exact column header name or letter) and `order` ('desc' for largest/highest, 'asc' for smallest/lowest); omit `range` to sort the active table.",
+            "INTENT: Sort table/data. Resolve the target sheet & table from RECENT SESSION ACTION LEDGER / WORKBOOK INVENTORY (pass explicit `sheet` and `table` if referring to 'yang baru disalin tadi' or another sheet!), and pass `column` (exact header name or letter) and `order` ('desc'|'asc') to `sort_range`.",
         );
     }
 
-    if has_any(&["saring", "filter", "tampilkan hanya", "show only"]) && !sheet_is_empty {
+    if has_any(&["saring", "filter", "tampilkan hanya", "show only"]) && (!sheet_is_empty || refers_to_previous_work) {
         return (
             UserIntent::FilterData,
-            "INTENT: Filter active data. Call `filter_range` with `column` (header name or letter) and `values` (or `clear: true`); omit `range`.",
+            "INTENT: Filter table/data. Resolve the target sheet & table from RECENT SESSION ACTION LEDGER / WORKBOOK INVENTORY (pass `sheet` and `table` if targeting another sheet!), and pass `column` (header name or letter) and `values` (or `clear: true`) to `filter_range`.",
         );
     }
 
-    if has_any(&["grafik", "diagram", "chart", "visual", "visualisasi", "pie", "doughnut", "bar chart", "column chart", "line chart"]) && has_tables {
+    if has_any(&["grafik", "diagram", "chart", "visual", "visualisasi", "pie", "doughnut", "bar chart", "column chart", "line chart"])
+        && (has_tables || refers_to_previous_work)
+    {
         return (
             UserIntent::ChartVisual,
-            "INTENT: Create chart from existing data. Call `insert_chart` with `type` and `title`; omit `range` so it binds cleanly to the active table without guessing coordinates.",
+            "INTENT: Create chart from existing data. Resolve the target sheet & table from RECENT SESSION ACTION LEDGER / WORKBOOK INVENTORY (pass explicit `sheet` and `table` if charting a table on another sheet!), and call `insert_chart` with `type` and `title`.",
         );
     }
 
@@ -1872,13 +1984,13 @@ pub(crate) fn analyze_user_intent(prompt: &str, sheet_is_empty: bool, has_tables
     if question_start && !build_words {
         return (
             UserIntent::QuestionAboutWorkbook,
-            "INTENT: Question about the workbook. Answer directly and concisely from the LIVE GRID & TABLE CONTEXT if the answer is already visible there; otherwise call `read_range` `{}` or `evaluate_formula`.",
+            "INTENT: Question about the workbook. Answer directly and concisely from LIVE GRID & WORKBOOK INVENTORY if visible; otherwise call `read_range` (with explicit `sheet` if asking about another sheet) or `evaluate_formula`.",
         );
     }
 
     (
         UserIntent::GeneralWorkOrder,
-        "INTENT: Workbook operation. Prefer one focused tool call; omit `range` when targeting the active table/selection to avoid coordinate guessing; use `=` formulas for calculations.",
+        "INTENT: Workbook operation. Resolve which sheet/entity the user means using RECENT SESSION ACTION LEDGER and WORKBOOK INVENTORY (for 'tadi'/'barusan'/'sebelumnya', pass explicit `sheet` and `table`/`range` even if another sheet is active!). Prefer one focused tool call and `=` formulas for calculations.",
     )
 }
 
@@ -2888,6 +3000,17 @@ mod tests {
 
         let (intent, _) = analyze_user_intent("Siapa presiden pertama Indonesia?", true, false);
         assert_eq!(intent, UserIntent::OutOfTopic);
+
+        // Passive "disalin" + "tadi" must never be misclassified as a fresh copy command or an empty-sheet report build!
+        let (intent, guide) = analyze_user_intent("oke ganti style table yang baru disalin tadi", false, true);
+        assert_eq!(intent, UserIntent::GeneralWorkOrder);
+        assert!(!guide.contains("INTENT: Copy specific table"), "must not trigger copy intent: {guide}");
+        assert!(guide.contains("RECENT SESSION ACTION LEDGER") && guide.contains("sheet"));
+
+        // Even when the user is currently viewing an empty sheet, referring to previous cross-sheet work still classifies properly.
+        let (intent, guide) = analyze_user_intent("urutkan table yang baru disalin tadi dari terbesar", true, false);
+        assert_eq!(intent, UserIntent::SortData);
+        assert!(guide.contains("sheet"));
     }
 
     #[test]

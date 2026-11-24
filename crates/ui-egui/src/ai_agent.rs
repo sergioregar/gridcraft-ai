@@ -435,10 +435,27 @@ pub(crate) struct TableProvenance {
     pub last_turn: u64,
 }
 
+/// Chronological record of an action performed by the AI Agent during this workbook session.
+/// Stores stable `SheetUid` so even if sheets are switched or renamed later, anaphoric references
+/// ("yang baru disalin tadi", "barusan dibuat", "sheet sebelumnya") resolve to the right live sheet!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionActionRecord {
+    pub turn: u64,
+    pub prompt: String,
+    pub tool: String,
+    pub sheet_uid: Option<u64>,
+    pub sheet_fallback: String,
+    pub source_sheet_uid: Option<u64>,
+    pub source_sheet_fallback: Option<String>,
+    pub range: Option<String>,
+    pub detail: String,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
 struct PreTurnTableSnap {
     sheet_uid: u64,
+    sheet_name: String,
     range: RangeRef,
     title: Option<String>,
     headers: Vec<String>,
@@ -452,9 +469,11 @@ struct ChatSession {
     messages: Vec<ChatEntry>,
     input: String,
     tracked_active_sheet: Option<(u64, String)>,
+    previous_active_sheet: Option<(u64, String)>,
     tracked_sheets: Vec<(u64, String)>,
     pending_sheet_events: Vec<String>,
     table_provenance: Vec<TableProvenance>,
+    action_ledger: Vec<SessionActionRecord>,
     turn_counter: u64,
 }
 
@@ -573,19 +592,22 @@ pub struct AiAgentState {
     last_user_prompt: String,
     last_prompt_sheet: String,
     last_prompt_backend: String,
-    /// Tracked active sheet `(uid, name)` and full workbook sheet roster for instant switch/rename awareness.
+    /// Tracked active sheet `(uid, name)`, previously active sheet `(uid, name)`, and full workbook sheet roster.
     tracked_active_sheet: Option<(u64, String)>,
+    previous_active_sheet: Option<(u64, String)>,
     tracked_sheets: Vec<(u64, String)>,
     pending_sheet_events: Vec<String>,
     /// Hidden per-table semantic provenance metadata (origin, merge history, last prompt/turn) kept
     /// strictly for the LLM — never rendered as clutter on the grid.
     table_provenance: Vec<TableProvenance>,
+    /// Chronological action ledger across turns so cross-sheet & conversational references stay accurate.
+    action_ledger: Vec<SessionActionRecord>,
     turn_counter: u64,
     #[cfg(not(target_arch = "wasm32"))]
     pre_turn_tables: Vec<PreTurnTableSnap>,
-    /// Snapshot of Table 1's style/formula/table blueprint before the turn starts so merged tables match Table 1!
+    /// Per-sheet table style/formula/table blueprints keyed by `sheet.uid` so cross-sheet edits never clobber siblings!
     #[cfg(not(target_arch = "wasm32"))]
-    table_blueprint: Option<TableStyleBlueprint>,
+    table_blueprints: std::collections::HashMap<u64, TableStyleBlueprint>,
     /// Persistent warm `agy --input-format stream-json --output-format stream-json` process for
     /// near-instant follow-up turns and live streaming tool execution.
     #[cfg(not(target_arch = "wasm32"))]
@@ -677,14 +699,16 @@ impl Default for AiAgentState {
             last_prompt_sheet: String::new(),
             last_prompt_backend: String::new(),
             tracked_active_sheet: None,
+            previous_active_sheet: None,
             tracked_sheets: Vec::new(),
             pending_sheet_events: Vec::new(),
             table_provenance: Vec::new(),
+            action_ledger: Vec::new(),
             turn_counter: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pre_turn_tables: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
-            table_blueprint: None,
+            table_blueprints: std::collections::HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             agy_session: Arc::new(Mutex::new(None)),
             #[cfg(not(target_arch = "wasm32"))]
@@ -974,9 +998,11 @@ impl AiAgentState {
                 messages: std::mem::take(&mut self.messages),
                 input: std::mem::take(&mut self.chat_input),
                 tracked_active_sheet: self.tracked_active_sheet.take(),
+                previous_active_sheet: self.previous_active_sheet.take(),
                 tracked_sheets: std::mem::take(&mut self.tracked_sheets),
                 pending_sheet_events: std::mem::take(&mut self.pending_sheet_events),
                 table_provenance: std::mem::take(&mut self.table_provenance),
+                action_ledger: std::mem::take(&mut self.action_ledger),
                 turn_counter: self.turn_counter,
             };
             if was_running {
@@ -988,18 +1014,22 @@ impl AiAgentState {
         self.messages = session.messages;
         self.chat_input = session.input;
         self.tracked_active_sheet = session.tracked_active_sheet;
+        self.previous_active_sheet = session.previous_active_sheet;
         self.tracked_sheets = session.tracked_sheets;
         self.pending_sheet_events = session.pending_sheet_events;
         self.table_provenance = session.table_provenance;
+        self.action_ledger = session.action_ledger;
         self.turn_counter = session.turn_counter;
         self.session_doc = Some(doc);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.table_blueprints.clear();
         self.error_notification = None;
         self.reset_agy_session();
     }
 
     /// Track live active sheet switches, sheet renames (using stable `SheetUid`), and added/deleted
-    /// sheets every frame so the AI Agent always knows which sheet is active and what any renamed
-    /// sheet used to be called.
+    /// sheets every frame so the AI Agent always knows which sheet is active, which was previously
+    /// active, and what any renamed sheet used to be called.
     pub fn sync_sheet_state(&mut self, wb: &gridcraft_engine::model::Workbook) {
         let cur_sheets: Vec<(u64, String)> = wb.sheets.iter().map(|s| (s.uid.get(), s.name.clone())).collect();
         let active_idx = wb.active_sheet();
@@ -1014,6 +1044,11 @@ impl AiAgentState {
                 if let Some((_, old_name)) = prev_sheets.iter().find(|(old_uid, _)| old_uid == uid)
                     && old_name != new_name
                 {
+                    if let Some((prev_uid, prev_name)) = &mut self.previous_active_sheet
+                        && prev_uid == uid
+                    {
+                        *prev_name = new_name.clone();
+                    }
                     let evt = format!("Sheet \"{old_name}\" was renamed to \"{new_name}\".");
                     self.push_sheet_event(evt);
                     if !self.messages.is_empty() {
@@ -1030,6 +1065,9 @@ impl AiAgentState {
             // 3. Detect deleted sheets.
             for (old_uid, old_name) in &prev_sheets {
                 if !cur_sheets.iter().any(|(uid, _)| uid == old_uid) {
+                    if self.previous_active_sheet.as_ref().is_some_and(|(u, _)| u == old_uid) {
+                        self.previous_active_sheet = None;
+                    }
                     self.push_sheet_event(format!("Sheet \"{old_name}\" was removed."));
                 }
             }
@@ -1041,13 +1079,10 @@ impl AiAgentState {
         {
             // If the previous sheet was just renamed too, report its current name cleanly.
             let from_label = cur_sheets.iter().find(|(u, _)| u == prev_uid).map(|(_, n)| n.as_str()).unwrap_or(prev_name.as_str());
+            self.previous_active_sheet = Some((*prev_uid, from_label.to_string()));
             self.push_sheet_event(format!("User switched active sheet from \"{from_label}\" to \"{cur_name}\"."));
             if !self.messages.is_empty() {
                 self.messages.push(ChatEntry::System(format!("Switched to sheet \"{cur_name}\"")));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.table_blueprint = None;
             }
         }
     }
@@ -1642,6 +1677,8 @@ fn show_compact_connected_bar(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
                     show_log_error_button(app, ui, t);
                     if !app.ai_agent.messages.is_empty() && ui.small_button("Clear").on_hover_text("Clear conversation").clicked() {
                         app.ai_agent.messages.clear();
+                        app.ai_agent.action_ledger.clear();
+                        app.ai_agent.pending_sheet_events.clear();
                         app.ai_agent.reset_agy_session();
                         #[cfg(not(target_arch = "wasm32"))]
                         if app.ai_agent.cli_agent == CliAgent::Agy && app.ai_agent.cli_status.is_connected() {
@@ -3583,6 +3620,7 @@ fn send_chat_prompt(state: &mut AiAgentState, prompt: String, ctx: egui::Context
                         &cmd,
                         &cli_model,
                         &prompt,
+                        &history,
                         control_tx,
                         agy_session,
                         &tx,
@@ -3674,82 +3712,419 @@ struct TableStyleBlueprint {
     secondary_tables: Vec<SecondaryTableSnapshot>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_sheet_index_opt(wb: &gridcraft_engine::model::Workbook, sel: Option<&str>) -> Result<usize, String> {
+    let Some(raw) = sel.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(wb.active_sheet());
+    };
+    let clean = raw.trim_matches('\'');
+    if let Some(i) = wb.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(clean)) {
+        return Ok(i);
+    }
+    if let Ok(i) = clean.parse::<usize>()
+        && i < wb.sheets.len()
+    {
+        return Ok(i);
+    }
+    let avail: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
+    Err(format!("sheet `{clean}` not found. Available sheets: {}", avail.join(", ")))
+}
+
+/// Run an operation scoped to `target_sheet` (if given), inside a single optional Undo group, and
+/// cleanly restore the user's currently viewed active sheet before returning to the UI loop!
+#[cfg(not(target_arch = "wasm32"))]
+fn run_scoped_on_app<F>(app: &mut SheetApp, target_sheet: Option<&str>, undo_label: Option<&str>, rollback_on_err: bool, f: F) -> Result<Value, String>
+where
+    F: FnOnce(&mut SheetApp, usize) -> Result<Value, String>,
+{
+    let (target_idx, orig_uid, switched) = {
+        let doc = app.session.doc().map_err(|e| e.to_string())?;
+        let orig_idx = doc.wb.active_sheet();
+        let target_idx = resolve_sheet_index_opt(&doc.wb, target_sheet)?;
+        let orig_uid = doc.wb.sheet(orig_idx).map(|s| s.uid);
+        (target_idx, orig_uid, target_idx != orig_idx)
+    };
+
+    let group_token = undo_label.and_then(|lbl| app.session.group_begin(lbl).ok());
+    if switched
+        && let Ok(doc_mut) = app.session.doc_mut()
+    {
+        if group_token.is_some() {
+            let _ = Arc::make_mut(&mut doc_mut.wb);
+        }
+        doc_mut.wb_switch_sheet(target_idx);
+    }
+
+    let res = f(app, target_idx);
+
+    if switched
+        && let Some(uid) = orig_uid
+        && let Ok(doc_mut) = app.session.doc_mut()
+        && let Some(restore_idx) = doc_mut.wb.sheets.iter().position(|s| s.uid == uid)
+    {
+        doc_mut.wb_switch_sheet(restore_idx);
+    }
+
+    if let Some(tok) = group_token {
+        if res.is_err() && rollback_on_err {
+            let _ = app.session.group_rollback(tok);
+        } else {
+            let _ = app.session.group_end(tok);
+        }
+    }
+    res
+}
+
+/// Map natural style/color hints (e.g. `"green"`, `"biru"`, `"dark"`, `"TableStyleLight9"`) to a
+/// real GridCraft gallery style ID, cycling cleanly to a visually distinct style when restyling without
+/// changing into the exact same look already applied!
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_table_style_name(raw_opt: Option<&str>, cur_formal_style: Option<&str>, cur_header_color: Option<&str>) -> String {
+    const GALLERY: &[&str] = &[
+        "TableStyleMedium2",
+        "TableStyleMedium4",
+        "TableStyleMedium6",
+        "TableStyleMedium3",
+        "TableStyleLight9",
+        "TableStyleMedium5",
+        "TableStyleDark9",
+        "TableStyleMedium7",
+    ];
+    let cur_fam_color = cur_header_color.unwrap_or("").to_ascii_lowercase();
+    if let Some(raw) = raw_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        let low = raw.to_ascii_lowercase();
+        let compact = low.replace([' ', '-', '_'], "");
+        for prefix in ["light", "medium", "dark"] {
+            if let Some(num_str) = compact.strip_prefix(&format!("tablestyle{prefix}")).or_else(|| compact.strip_prefix(prefix))
+                && let Ok(n) = num_str.parse::<u32>()
+                && n >= 1
+            {
+                let fam = match prefix {
+                    "light" => "Light",
+                    "dark" => "Dark",
+                    _ => "Medium",
+                };
+                return format!("TableStyle{fam}{n}");
+            }
+        }
+        if low.contains("hijau muda") || low.contains("lime") {
+            return "TableStyleMedium7".into();
+        }
+        if low.contains("hijau") || low.contains("green") || low.contains("forest") {
+            return "TableStyleMedium4".into();
+        }
+        if low.contains("ungu") || low.contains("purple") {
+            return "TableStyleMedium6".into();
+        }
+        if low.contains("oranye") || low.contains("orange") || low.contains("jingga") || low.contains("amber") {
+            return "TableStyleMedium3".into();
+        }
+        if low.contains("toska") || low.contains("cyan") || low.contains("teal") || low.contains("aqua") {
+            return "TableStyleMedium5".into();
+        }
+        if low.contains("biru") || low.contains("blue") {
+            return if cur_formal_style == Some("TableStyleMedium2") { "TableStyleMedium9".into() } else { "TableStyleMedium2".into() };
+        }
+        if low.contains("abu") || low.contains("gray") || low.contains("grey") || low.contains("slate") || low.contains("neutral") {
+            return "TableStyleMedium1".into();
+        }
+        if low.contains("hitam") || low.contains("black") || low.contains("gelap") || low.contains("dark") {
+            return if cur_formal_style == Some("TableStyleDark9") { "TableStyleDark2".into() } else { "TableStyleDark9".into() };
+        }
+        if low.contains("terang") || low.contains("light") || low.contains("minimal") || low.contains("clean") || low.contains("putih") {
+            return if cur_formal_style == Some("TableStyleLight9") { "TableStyleLight11".into() } else { "TableStyleLight9".into() };
+        }
+    }
+
+    for &candidate in GALLERY {
+        if cur_formal_style == Some(candidate) {
+            continue;
+        }
+        let collides_with_header = match candidate {
+            "TableStyleMedium2" | "TableStyleLight9" => cur_fam_color.starts_with("blue") || cur_fam_color.starts_with("teal"),
+            "TableStyleMedium4" | "TableStyleMedium7" => cur_fam_color.starts_with("green"),
+            "TableStyleMedium6" => cur_fam_color.starts_with("purple"),
+            "TableStyleMedium3" => cur_fam_color.starts_with("orange"),
+            "TableStyleMedium5" => cur_fam_color.starts_with("teal") || cur_fam_color.starts_with("blue"),
+            _ => false,
+        };
+        if !collides_with_header {
+            return candidate.into();
+        }
+    }
+    "TableStyleMedium4".into()
+}
+
+/// Remove manual cell-level fills, explicit font colors, and manual table-body borders inside
+/// `range` on `sheet_idx` when re-styling to a `TableStyle*` gallery look, because GridCraft's
+/// `table_cell_style` lets non-default cell fills/colors override `TableStyle*`.
+/// Preserves number formats, alignment, wrap, indent, font family/size, and header/totals bolding.
+#[cfg(not(target_arch = "wasm32"))]
+fn clear_masking_table_cell_styles(app: &mut SheetApp, sheet_idx: usize, range: RangeRef) {
+    use gridcraft_engine::model::{Borders, Color, Fill};
+    let Ok(doc) = app.session.doc_mut() else {
+        return;
+    };
+    let wb = Arc::make_mut(&mut doc.wb);
+    let mut cell_updates = Vec::new();
+    if let Some(sh) = wb.sheet(sheet_idx) {
+        for r in range.start.row..=range.end.row {
+            for c in range.start.col..=range.end.col {
+                let at = CellRef::new(r, c);
+                let sid = sh.style_id(at);
+                if sid != gridcraft_engine::model::StyleId::DEFAULT {
+                    cell_updates.push((at, sid));
+                }
+            }
+        }
+    }
+    let mut cache = std::collections::HashMap::new();
+    let mut new_cells = Vec::with_capacity(cell_updates.len());
+    for (at, sid) in cell_updates {
+        let new_sid = *cache.entry(sid).or_insert_with(|| {
+            wb.styles.derive(sid, |st| {
+                st.fill = Fill::default();
+                st.font.color = Color::Auto;
+                st.borders = Borders::default();
+            })
+        });
+        new_cells.push((at, new_sid));
+    }
+    if let Some(sh_mut) = wb.sheet_mut(sheet_idx) {
+        for (at, new_sid) in new_cells {
+            sh_mut.set_style(at, new_sid);
+        }
+    }
+}
+
+/// Style, convert, or cycle the style of a targeted table on `sheet` (works even when the user is
+/// currently viewing a different sheet, and when the table came from `create_report` / `copy_table`).
+#[cfg(not(target_arch = "wasm32"))]
+fn style_table_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, String> {
+    let sheet_opt = params.get("sheet").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let tbl_sel = params.get("table").cloned().filter(|v| !v.is_null());
+    let range_param = params.get("range").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let explicit_style = params.get("style").or_else(|| params.get("color")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let explicit_name = params.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let header_opt = params.get("header").and_then(Value::as_bool);
+    let force_restyle = params.get("restyle").and_then(Value::as_bool).unwrap_or(false);
+
+    run_scoped_on_app(app, sheet_opt.as_deref(), Some("Table Style"), true, |app, target_idx| {
+        let (sheet_name, target_range, formal_match, cur_header_color) = {
+            let doc = app.session.doc().map_err(|e| e.to_string())?;
+            let sh = doc.wb.sheet(target_idx).ok_or_else(|| "target sheet unavailable".to_string())?;
+            let indicators = detect_sheet_table_indicators(sh);
+
+            let chosen_ind = if let Some(ref sel) = tbl_sel {
+                let found = resolve_table_selector(&doc.wb, sh, &app.ai_agent.table_provenance, sel).ok_or_else(|| {
+                    let avail: Vec<String> = indicators.iter().map(|t| format!("{} ({})", t.display_label, t.range.a1())).collect();
+                    format!("table `{sel}` not found on `{}`. Available: {}", sh.name, if avail.is_empty() { "none".into() } else { avail.join(", ") })
+                })?;
+                Some(found)
+            } else if let Some(ref r_str) = range_param {
+                let parsed = RangeRef::parse(split_sheet(r_str).1).ok_or_else(|| format!("invalid range `{r_str}`"))?;
+                indicators.iter().find(|t| t.range == parsed || ranges_intersect(t.range, parsed)).cloned()
+            } else {
+                indicators.first().cloned()
+            };
+
+            let range = if let Some(ref r_str) = range_param
+                && tbl_sel.is_none()
+            {
+                RangeRef::parse(split_sheet(r_str).1).ok_or_else(|| format!("invalid range `{r_str}`"))?
+            } else if let Some(ref ind) = chosen_ind {
+                ind.range
+            } else if let Some(ft) = sh.tables.first() {
+                ft.range
+            } else if let Some(used) = sh.used_range() {
+                used
+            } else {
+                return Err(format!("sheet `{}` is empty; no table to style", sh.name));
+            };
+
+            let formal = sh
+                .tables
+                .iter()
+                .find(|ft| ft.range == range || ft.range.intersects(&range))
+                .map(|ft| (ft.name.clone(), ft.style.clone(), ft.range));
+            let hdr_color = chosen_ind.as_ref().and_then(|ind| table_header_color_label(&doc.wb, target_idx, sh, ind));
+            (sh.name.clone(), range, formal, hdr_color)
+        };
+
+        let is_restyle = force_restyle || formal_match.is_some() || explicit_style.is_some();
+        let target_style = if is_restyle {
+            resolve_table_style_name(explicit_style.as_deref(), formal_match.as_ref().map(|(_, s, _)| s.as_str()), cur_header_color.as_deref())
+        } else {
+            explicit_style.clone().unwrap_or_else(|| "TableStyleMedium2".to_string())
+        };
+
+        if let Some((ft_name, _, ft_range)) = formal_match {
+            if is_restyle {
+                clear_masking_table_cell_styles(app, target_idx, ft_range);
+            }
+            app.run("table.style", json!({"table": ft_name, "style": target_style}))?;
+            let final_name = if let Some(ref new_name) = explicit_name
+                && !new_name.eq_ignore_ascii_case(&ft_name)
+            {
+                let _ = app.run("table.rename", json!({"table": ft_name, "name": new_name}));
+                new_name.clone()
+            } else {
+                ft_name
+            };
+            if is_restyle
+                && let Some(uid) = app.session.doc().ok().and_then(|d| d.wb.sheet(target_idx)).map(|s| s.uid.get())
+            {
+                app.ai_agent.table_blueprints.remove(&uid);
+            }
+            return Ok(json!({
+                "sheet": sheet_name,
+                "table": final_name,
+                "range": ft_range.a1(),
+                "style": target_style,
+                "restyled": true,
+            }));
+        }
+
+        if is_restyle {
+            clear_masking_table_cell_styles(app, target_idx, target_range);
+        }
+        let mut p = json!({"range": target_range.a1(), "style": target_style, "header": header_opt.unwrap_or(true)});
+        if let Some(ref n) = explicit_name {
+            p["name"] = json!(n);
+        }
+        let mut res = app.run("home.formatAsTable", p)?;
+        if is_restyle
+            && let Some(uid) = app.session.doc().ok().and_then(|d| d.wb.sheet(target_idx)).map(|s| s.uid.get())
+        {
+            app.ai_agent.table_blueprints.remove(&uid);
+        }
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("sheet".into(), json!(sheet_name));
+            obj.insert("style".into(), json!(target_style));
+            obj.insert("restyled".into(), json!(is_restyle));
+        }
+        Ok(res)
+    })
+}
+
 /// Handle custom AI-specific control methods directly on `SheetApp` (on the UI thread):
-/// - `"ai.capture_blueprint"`: snapshots Table 1's exact styles, number formats, formulas, sparklines,
-///   conditional formats, and secondary tables before a turn modifies the sheet.
-/// - `"ai.sync_table_format"`: ensures that when tables are merged or expanded, 100% of rows and columns
-///   follow Table 1's exact formatting, number formats, formulas, sparklines, and conditional formatting,
-///   and clears any leftover cells/styles from absorbed secondary tables.
-/// - `"ai.deep_clear"`: completely deletes cell data, cell background colors/styles, formal tables,
-///   chart widgets, sparklines, conditional formats, shapes, images, and merges.
-/// - `"ai.cleanup_orphaned_charts"`: removes any chart widgets or formal tables whose underlying cells
-///   have been cleared, and runs a full sheet deep-clear if no data cells remain on the sheet.
+/// - `"ai.capture_blueprint"`: snapshots every sheet's Table 1 styles, number formats, formulas,
+///   sparklines, conditional formats, and secondary tables before a turn runs.
+/// - `"ai.record_turn_table_metadata"`: updates per-table semantic provenance AND the chronological
+///   `SessionActionRecord` ledger using stable `SheetUid`s.
+/// - `"ai.exec_scoped"`: runs any single command on a named `sheet` while keeping the user's active tab!
+/// - `"ai.style_table"`: creates or restyles a formal/2D table cleanly on any `sheet`.
+/// - `"ai.sync_table_format"`, `"ai.deep_clear"`, `"ai.cleanup_orphaned_charts"`,
+///   `"ai.batch_execute"`, `"ai.reconcile_table_styles"`, `"ai.ensure_filter"`.
 #[cfg(not(target_arch = "wasm32"))]
 fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) -> Option<Value> {
     match method {
         "ai.capture_blueprint" => {
-            app.ai_agent.table_blueprint = capture_table_blueprint_from_app(app);
+            app.ai_agent.table_blueprints = capture_table_blueprints_from_app(app);
             snapshot_tables_before_turn_on_app(app);
-            Some(json!({"ok": true, "result": {"captured": app.ai_agent.table_blueprint.is_some()}}))
+            Some(json!({"ok": true, "result": {"captured": !app.ai_agent.table_blueprints.is_empty()}}))
         }
         "ai.record_turn_table_metadata" => {
             let prompt = params.get("prompt").and_then(Value::as_str).unwrap_or("");
-            let tracked = record_turn_table_metadata_on_app(app, prompt);
+            let actions = params.get("actions").and_then(Value::as_array).cloned().unwrap_or_default();
+            let tracked = record_turn_table_metadata_on_app(app, prompt, &actions);
             Some(json!({"ok": true, "result": {"tracked": tracked}}))
         }
+        "ai.exec_scoped" => {
+            let Some(cmd) = params.get("command").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                return Some(json!({"ok": false, "error": "missing `command`"}));
+            };
+            let sheet_opt = params.get("sheet").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let run_params = params.get("params").cloned().filter(|v| !v.is_null()).unwrap_or_else(|| json!({}));
+            let no_group = matches!(
+                cmd,
+                "document.inspect"
+                    | "sheet.read"
+                    | "cell.get"
+                    | "selection.stats"
+                    | "history.list"
+                    | "app.commands"
+                    | "formulas.evaluate"
+                    | "formulas.functions"
+                    | "pivot.list"
+                    | "whatif.scenarioList"
+                    | "macro.list"
+                    | "find.find"
+                    | "edit.undo"
+                    | "edit.redo"
+            ) || cmd.starts_with("file.");
+            let undo_lbl = (!no_group && sheet_opt.is_some()).then_some(cmd);
+            let res = run_scoped_on_app(app, sheet_opt, undo_lbl, true, |app, _| app.run(cmd, run_params));
+            match res {
+                Ok(v) => Some(json!({"ok": true, "result": v})),
+                Err(e) => Some(json!({"ok": false, "error": e})),
+            }
+        }
+        "ai.style_table" => match style_table_on_app(app, params) {
+            Ok(v) => Some(json!({"ok": true, "result": v})),
+            Err(e) => Some(json!({"ok": false, "error": e})),
+        },
         "ai.sync_table_format" => {
             let merge_requested = params.get("merge_requested").and_then(Value::as_bool).unwrap_or(false);
-            let synced = apply_table_blueprint_on_app(app, merge_requested);
+            let sheet_opt = params.get("sheet").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let synced = run_scoped_on_app(app, sheet_opt, None, false, |app, idx| {
+                Ok(json!(apply_table_blueprint_on_sheet(app, idx, merge_requested)))
+            })
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
             Some(json!({"ok": true, "result": {"synced": synced}}))
         }
         "ai.deep_clear" => {
             let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
-            let range_str = params.get("range").and_then(Value::as_str).unwrap_or("").trim();
-            if let Some(tbl_sel) = params.get("table")
-                && range_str.is_empty()
-                && !all
-            {
-                let resolved = app.session.active().and_then(|d| {
-                    let sh = d.wb.active()?;
-                    resolve_table_selector(&d.wb, sh, &app.ai_agent.table_provenance, tbl_sel)
-                });
-                let Some(ind) = resolved else {
-                    let avail = app
-                        .session
-                        .active()
-                        .and_then(|d| d.wb.active())
-                        .map(|sh| {
-                            detect_sheet_table_indicators(sh)
-                                .into_iter()
-                                .map(|t| format!("{} ({})", t.display_label, t.range.a1()))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        })
-                        .unwrap_or_default();
-                    return Some(json!({
-                        "ok": false,
-                        "error": format!("table `{tbl_sel}` not found on the active sheet. Available tables: {}", if avail.is_empty() { "none".into() } else { avail })
-                    }));
+            let range_str = params.get("range").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let sheet_prefix = if range_str.is_empty() { None } else { split_sheet(&range_str).0 };
+            let sheet_opt = params.get("sheet").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or(sheet_prefix);
+            let tbl_sel = params.get("table").cloned();
+            let res = run_scoped_on_app(app, sheet_opt.as_deref(), Some("Clear"), true, |app, idx| {
+                if let Some(tbl) = tbl_sel
+                    && range_str.is_empty()
+                    && !all
+                {
+                    let resolved = app.session.active().and_then(|d| {
+                        let sh = d.wb.sheet(idx)?;
+                        resolve_table_selector(&d.wb, sh, &app.ai_agent.table_provenance, &tbl)
+                    });
+                    let Some(ind) = resolved else {
+                        let avail = app
+                            .session
+                            .active()
+                            .and_then(|d| d.wb.sheet(idx))
+                            .map(|sh| {
+                                detect_sheet_table_indicators(sh)
+                                    .into_iter()
+                                    .map(|t| format!("{} ({})", t.display_label, t.range.a1()))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        return Err(format!(
+                            "table `{tbl}` not found on target sheet. Available tables: {}",
+                            if avail.is_empty() { "none".into() } else { avail }
+                        ));
+                    };
+                    deep_clear_on_app(app, Some(ind.range));
+                    return Ok(json!({"cleared": true, "table": ind.display_label, "range": ind.range.a1()}));
+                }
+                if all || range_str.is_empty() || range_str.eq_ignore_ascii_case("all") {
+                    deep_clear_on_app(app, None);
+                    return Ok(json!({"cleared": true, "all": true}));
+                }
+                let Some(range) = RangeRef::parse(split_sheet(&range_str).1) else {
+                    return Err(format!("invalid range `{range_str}`: pass an A1 range like A1:C20 (or all=true to clear the sheet)"));
                 };
-                deep_clear_on_app(app, Some(ind.range));
-                return Some(json!({"ok": true, "result": {"cleared": true, "table": ind.display_label, "range": ind.range.a1()}}));
+                deep_clear_on_app(app, Some(range));
+                Ok(json!({"cleared": true, "range": range_str}))
+            });
+            match res {
+                Ok(v) => Some(json!({"ok": true, "result": v})),
+                Err(e) => Some(json!({"ok": false, "error": e})),
             }
-            if all || range_str.is_empty() || range_str.eq_ignore_ascii_case("all") {
-                deep_clear_on_app(app, None);
-                return Some(json!({"ok": true, "result": {"cleared": true, "all": true}}));
-            }
-            let Some(range) = RangeRef::parse(split_sheet(range_str).1) else {
-                // A range the model meant to clear but that cannot be parsed must never fall through
-                // to "clear the whole sheet": report it so the agent retries with a valid A1 range.
-                return Some(json!({
-                    "ok": false,
-                    "error": format!(
-                        "invalid range `{range_str}`: pass an A1 range like A1:C20 (or all=true to clear the sheet)"
-                    )
-                }));
-            };
-            deep_clear_on_app(app, Some(range));
-            Some(json!({"ok": true, "result": {"cleared": true, "range": range_str}}))
         }
         "ai.workbook_tables" => Some(json!({"ok": true, "result": workbook_tables_json_on_app(app)})),
         "ai.copy_table" => match copy_tables_on_app(app, params) {
@@ -3757,7 +4132,11 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
             Err(e) => Some(json!({"ok": false, "error": e})),
         },
         "ai.cleanup_orphaned_charts" => {
-            let cleaned = cleanup_orphaned_charts_on_app(app);
+            let sheet_opt = params.get("sheet").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let cleaned = run_scoped_on_app(app, sheet_opt, None, false, |app, _| Ok(json!(cleanup_orphaned_charts_on_app(app))))
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             Some(json!({"ok": true, "result": {"cleaned": cleaned}}))
         }
         "ai.batch_execute" => {
@@ -3767,71 +4146,83 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
             let stop_on_error = params.get("stop_on_error").and_then(Value::as_bool).unwrap_or(false);
             let reconcile_writes = params.get("reconcile_writes").and_then(Value::as_bool).unwrap_or(false);
             let label = params.get("label").and_then(Value::as_str).unwrap_or("AI Agent");
-            let can_group = items.len() > 1
+            let sheet_opt = params.get("sheet").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let can_group = (items.len() > 1 || sheet_opt.is_some())
                 && !items.iter().any(|item| {
                     let cmd = item.get("command").and_then(Value::as_str).unwrap_or("");
                     matches!(cmd, "edit.undo" | "edit.redo") || cmd.starts_with("file.")
                 });
-            let group_token = if can_group { app.session.group_begin(label).ok() } else { None };
-            let mut results = Vec::with_capacity(items.len());
-            for (index, item) in items.iter().enumerate() {
-                let cmd = item.get("command").and_then(Value::as_str).unwrap_or("");
-                let p = item.get("params").cloned().unwrap_or_else(|| json!({}));
-                let run_params = if p.is_null() { json!({}) } else { p };
-                let written_opt = if reconcile_writes && matches!(cmd, "range.setValues" | "cell.set") {
-                    written_range_from_params(&run_params).and_then(|s| RangeRef::parse(split_sheet(&s).1))
-                } else {
-                    None
-                };
-                match app.run(cmd, run_params) {
-                    Ok(v) => {
-                        if reconcile_writes && matches!(cmd, "range.setValues" | "cell.set" | "edit.paste" | "home.paste" | "home.insertCopiedCells")
-                        {
-                            reconcile_table_styles_on_app(app, written_opt);
+            let undo_lbl = can_group.then_some(label);
+            let batch_res = run_scoped_on_app(app, sheet_opt, undo_lbl, false, |app, _| {
+                let mut results = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let cmd = item.get("command").and_then(Value::as_str).unwrap_or("");
+                    let p = item.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let run_params = if p.is_null() { json!({}) } else { p };
+                    let written_opt = if reconcile_writes && matches!(cmd, "range.setValues" | "cell.set") {
+                        written_range_from_params(&run_params).and_then(|s| RangeRef::parse(split_sheet(&s).1))
+                    } else {
+                        None
+                    };
+                    match app.run(cmd, run_params) {
+                        Ok(v) => {
+                            if reconcile_writes && matches!(cmd, "range.setValues" | "cell.set" | "edit.paste" | "home.paste" | "home.insertCopiedCells")
+                            {
+                                reconcile_table_styles_on_app(app, written_opt);
+                            }
+                            results.push(json!({"index": index, "command": cmd, "ok": true, "result": v}));
                         }
-                        results.push(json!({"index": index, "command": cmd, "ok": true, "result": v}));
-                    }
-                    Err(e) => {
-                        results.push(json!({"index": index, "command": cmd, "ok": false, "error": e}));
-                        if stop_on_error {
-                            break;
+                        Err(e) => {
+                            results.push(json!({"index": index, "command": cmd, "ok": false, "error": e}));
+                            if stop_on_error {
+                                break;
+                            }
                         }
                     }
                 }
+                let failed = results.iter().filter(|r| r.get("ok").and_then(Value::as_bool) != Some(true)).count();
+                Ok(json!({"ran": results.len(), "failed": failed, "results": results}))
+            });
+            match batch_res {
+                Ok(v) => Some(json!({"ok": true, "result": v})),
+                Err(e) => Some(json!({"ok": false, "error": e})),
             }
-            if let Some(token) = group_token {
-                let _ = app.session.group_end(token);
-            }
-            let failed = results.iter().filter(|r| r.get("ok").and_then(Value::as_bool) != Some(true)).count();
-            Some(json!({"ok": true, "result": {"ran": results.len(), "failed": failed, "results": results}}))
         }
         "ai.reconcile_table_styles" => {
             let written =
                 params.get("range").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).and_then(|s| RangeRef::parse(split_sheet(s).1));
-            let changed = reconcile_table_styles_on_app(app, written);
+            let sheet_opt = params.get("sheet").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let changed = run_scoped_on_app(app, sheet_opt, None, false, |app, _| Ok(json!(reconcile_table_styles_on_app(app, written))))
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             Some(json!({"ok": true, "result": {"reconciled": changed}}))
         }
         "ai.ensure_filter" => {
             let Some(range_str) = params.get("range").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
                 return Some(json!({"ok": false, "error": "missing `range`"}));
             };
-            let (_, body) = split_sheet(range_str);
+            let (prefix, body) = split_sheet(range_str);
             let Some(target) = RangeRef::parse(body) else {
                 return Some(json!({"ok": false, "error": format!("invalid range `{range_str}`")}));
             };
-            let already_ok =
-                app.session.active().and_then(|d| d.wb.active()).and_then(|sh| sh.autofilter.as_ref()).is_some_and(|af| af.range == target);
-            if !already_ok {
-                // If a stale AutoFilter exists on a different range (e.g. `A1:A1`), toggle it off first.
-                let has_other = app.session.active().and_then(|d| d.wb.active()).is_some_and(|sh| sh.autofilter.is_some());
-                if has_other {
-                    let _ = app.run("data.filter", json!({}));
+            let sheet_opt = params.get("sheet").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or(prefix);
+            let res = run_scoped_on_app(app, sheet_opt.as_deref(), Some("Filter"), true, |app, idx| {
+                let already_ok =
+                    app.session.active().and_then(|d| d.wb.sheet(idx)).and_then(|sh| sh.autofilter.as_ref()).is_some_and(|af| af.range == target);
+                if !already_ok {
+                    let has_other = app.session.active().and_then(|d| d.wb.sheet(idx)).is_some_and(|sh| sh.autofilter.is_some());
+                    if has_other {
+                        let _ = app.run("data.filter", json!({}));
+                    }
+                    app.run("data.filter", json!({"range": target.a1()}))?;
                 }
-                if let Err(e) = app.run("data.filter", json!({"range": target.a1()})) {
-                    return Some(json!({"ok": false, "error": e}));
-                }
+                Ok(json!({"range": target.a1()}))
+            });
+            match res {
+                Ok(v) => Some(json!({"ok": true, "result": v})),
+                Err(e) => Some(json!({"ok": false, "error": e})),
             }
-            Some(json!({"ok": true, "result": {"range": target.a1()}}))
         }
         _ => None,
     }
@@ -3885,21 +4276,35 @@ fn classify_rgb_color_name(rgb: [u8; 3]) -> &'static str {
     }
 }
 
-/// Detect the header fill color label (e.g. `"green (#1D6F42)"`, `"blue (#4A4AE8)"`) for hidden table metadata.
+/// Detect the header fill color label (e.g. `"green (#1D6F42)"`, `"blue (#4A4AE8)"`) for hidden
+/// table metadata, checking explicit cell fill first and formal `TableStyle*` rendering second.
 #[cfg(not(target_arch = "wasm32"))]
 fn table_header_color_label(
     wb: &gridcraft_engine::model::Workbook,
+    sheet_idx: usize,
     sh: &gridcraft_engine::model::Sheet,
     ind: &SheetTableIndicator,
 ) -> Option<String> {
     let row = ind.header_row.unwrap_or(ind.range.start.row);
     for col in ind.range.start.col..=ind.range.end.col {
-        let st = wb.styles.get(sh.style_id(CellRef::new(row, col)));
+        let cell_ref = CellRef::new(row, col);
+        let st = wb.styles.get(sh.style_id(cell_ref));
         if st.fill.pattern == gridcraft_engine::model::PatternType::Solid
             && let Some(rgb) = st.fill.fg.resolve(&wb.theme)
             && rgb != [255, 255, 255]
         {
             return Some(format!("{} (#{:02X}{:02X}{:02X})", classify_rgb_color_name(rgb), rgb[0], rgb[1], rgb[2]));
+        }
+        if ind.is_formal
+            && let Some(ft) = sh.tables.iter().find(|t| t.range == ind.range)
+        {
+            let eff = gridcraft_engine::tables::table_cell_style(wb, sheet_idx, ft, cell_ref);
+            if eff.fill.pattern == gridcraft_engine::model::PatternType::Solid
+                && let Some(rgb) = eff.fill.fg.resolve(&wb.theme)
+                && rgb != [255, 255, 255]
+            {
+                return Some(format!("{} (#{:02X}{:02X}{:02X})", classify_rgb_color_name(rgb), rgb[0], rgb[1], rgb[2]));
+            }
         }
     }
     None
@@ -4100,11 +4505,13 @@ fn snapshot_tables_before_turn_on_app(app: &mut SheetApp) {
     let mut snaps = Vec::new();
     for sh in &doc.wb.sheets {
         let uid = sh.uid.get();
+        let sheet_name = sh.name.clone();
         for ind in detect_sheet_table_indicators(sh) {
             let data_rows = if ind.data_end_row >= ind.data_start_row { (ind.data_end_row - ind.data_start_row + 1) as usize } else { 0 };
             let title = (!ind.name.eq_ignore_ascii_case(&format!("Table {}", ind.index))).then(|| ind.name.clone());
             snaps.push(PreTurnTableSnap {
                 sheet_uid: uid,
+                sheet_name: sheet_name.clone(),
                 range: ind.range,
                 title,
                 headers: ind.headers.clone(),
@@ -4117,9 +4524,10 @@ fn snapshot_tables_before_turn_on_app(app: &mut SheetApp) {
 }
 
 /// Diff pre-turn and post-turn tables across every sheet to maintain hidden `TableProvenance`
-/// metadata (`created`, `merged/combined from previous tables`, `copied from ...`, `expanded`).
+/// metadata (`created`, `merged/combined from previous tables`, `copied/derived from ...`, `expanded`)
+/// AND append turn tool actions to the chronological `SessionActionRecord` ledger.
 #[cfg(not(target_arch = "wasm32"))]
-fn record_turn_table_metadata_on_app(app: &mut SheetApp, user_prompt: &str) -> usize {
+fn record_turn_table_metadata_on_app(app: &mut SheetApp, user_prompt: &str, actions: &[Value]) -> usize {
     let cur_tables: Vec<(u64, SheetTableIndicator, Vec<String>, usize)> = {
         let Ok(doc) = app.session.doc() else {
             return 0;
@@ -4281,9 +4689,31 @@ fn record_turn_table_metadata_on_app(app: &mut SheetApp, user_prompt: &str) -> u
                     updated_prov[i].range = ind.range;
                 }
             } else {
-                let origin =
-                    if short_prompt.is_empty() { format!("created (turn #{turn})") } else { format!("created (turn #{turn}: '{short_prompt}')") };
-                let step = format!("turn #{turn}: created ({short_prompt})");
+                let cross_src = pre_snaps.iter().filter(|s| s.sheet_uid != uid).find(|src| {
+                    let matched_hdrs = src
+                        .headers
+                        .iter()
+                        .filter(|sh_hdr| {
+                            let clean = sh_hdr.trim();
+                            !clean.is_empty() && ind.headers.iter().any(|ch| ch.trim().eq_ignore_ascii_case(clean))
+                        })
+                        .count();
+                    let matched_items =
+                        src.sample_items.iter().filter(|si| cur_items.iter().any(|ci| ci.eq_ignore_ascii_case(si))).count();
+                    matched_hdrs >= 2 || matched_items >= 2 || (matched_hdrs >= 1 && matched_items >= 1)
+                });
+                let (origin, step) = if let Some(src) = cross_src {
+                    let src_lbl = src.title.as_deref().unwrap_or("table");
+                    (
+                        format!("copied/derived from {} ({src_lbl}) (turn #{turn})", src.sheet_name),
+                        format!("turn #{turn}: copied/derived from {} ({short_prompt})", src.sheet_name),
+                    )
+                } else {
+                    (
+                        if short_prompt.is_empty() { format!("created (turn #{turn})") } else { format!("created (turn #{turn}: '{short_prompt}')") },
+                        format!("turn #{turn}: created ({short_prompt})"),
+                    )
+                };
                 if let Some(i) = existing_idx {
                     updated_prov[i].range = ind.range;
                     updated_prov[i].origin = origin;
@@ -4311,6 +4741,55 @@ fn record_turn_table_metadata_on_app(app: &mut SheetApp, user_prompt: &str) -> u
     // Prune provenance for tables that no longer exist on any sheet.
     updated_prov.retain(|p| cur_tables.iter().any(|(u, ind, _, _)| *u == p.sheet_uid && range_overlap_area(p.range, ind.range) > 0));
     app.ai_agent.table_provenance = updated_prov;
+
+    if !actions.is_empty()
+        && let Ok(doc) = app.session.doc()
+    {
+        let sheets_meta: Vec<(u64, String)> = doc.wb.sheets.iter().map(|s| (s.uid.get(), s.name.clone())).collect();
+        let active_idx = doc.wb.active_sheet();
+        let active_pair = sheets_meta.get(active_idx).cloned().unwrap_or((0, "Sheet1".into()));
+        let resolve_ref = |name_opt: Option<&str>| -> Option<(Option<u64>, String)> {
+            let raw = name_opt.map(str::trim).filter(|s| !s.is_empty())?;
+            let clean = raw.trim_matches('\'');
+            if let Some((uid, real_name)) = sheets_meta.iter().find(|(_, n)| n.eq_ignore_ascii_case(clean)) {
+                Some((Some(*uid), real_name.clone()))
+            } else {
+                Some((None, clean.to_string()))
+            }
+        };
+        for act in actions {
+            let tool = act.get("tool").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if tool.is_empty() {
+                continue;
+            }
+            let (sheet_uid, sheet_fallback) = match resolve_ref(act.get("sheet").and_then(Value::as_str)) {
+                Some((uid, name)) => (uid, name),
+                None => ((active_pair.0 != 0).then_some(active_pair.0), active_pair.1.clone()),
+            };
+            let (source_sheet_uid, source_sheet_fallback) = match resolve_ref(act.get("sourceSheet").and_then(Value::as_str)) {
+                Some((uid, name)) => (uid, Some(name)),
+                None => (None, None),
+            };
+            let range = act.get("range").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let detail = act.get("detail").and_then(Value::as_str).unwrap_or("").to_string();
+            app.ai_agent.action_ledger.push(SessionActionRecord {
+                turn,
+                prompt: short_prompt.clone(),
+                tool,
+                sheet_uid,
+                sheet_fallback,
+                source_sheet_uid,
+                source_sheet_fallback,
+                range,
+                detail,
+            });
+        }
+        if app.ai_agent.action_ledger.len() > 24 {
+            let drop_n = app.ai_agent.action_ledger.len() - 24;
+            app.ai_agent.action_ledger.drain(0..drop_n);
+        }
+    }
+
     app.ai_agent.table_provenance.len()
 }
 
@@ -4373,8 +4852,8 @@ fn resolve_table_selector(
     let max_turn = tables.iter().filter_map(|t| find_matching_provenance(provenance, uid, t.range).map(|p| p.last_turn)).max().unwrap_or(0);
 
     let wants_merged = ["gabung", "gabungan", "satukan", "kombinasi", "merge", "merged", "combine", "combined"].iter().any(|k| low.contains(k));
-    let wants_copied = ["salin", "salinan", "copy", "copied"].iter().any(|k| low.contains(k));
-    let wants_latest = ["terbaru", "baru", "latest", "newest", "recent"].iter().any(|k| low.contains(k));
+    let wants_copied = ["salin", "salinan", "disalin", "copy", "copied", "duplikat"].iter().any(|k| low.contains(k));
+    let wants_latest = ["terbaru", "baru", "barusan", "tadi", "latest", "newest", "recent", "just"].iter().any(|k| low.contains(k));
 
     let wanted_color: Option<&str> = if low.contains("hijau") || low.contains("green") {
         Some("green")
@@ -4419,6 +4898,11 @@ fn resolve_table_selector(
         "dari",
         "sebelumnya",
         "sebelum",
+        "tadi",
+        "barusan",
+        "baru",
+        "saja",
+        "just",
         "the",
         "of",
         "from",
@@ -4438,12 +4922,13 @@ fn resolve_table_selector(
     let tokens: Vec<String> =
         low.split(|c: char| !c.is_alphanumeric() && c != '-').filter(|w| w.len() >= 2 && !stopwords.contains(w)).map(str::to_string).collect();
 
+    let sh_idx = wb.sheets.iter().position(|s| s.uid == sh.uid).unwrap_or(0);
     let mut best: Option<(i32, SheetTableIndicator)> = None;
     for t in &tables {
         let mut score = 0i32;
         let prov = find_matching_provenance(provenance, uid, t.range);
         let pos = table_spatial_position(t, &tables);
-        let color_lbl = table_header_color_label(wb, sh, t).unwrap_or_default().to_ascii_lowercase();
+        let color_lbl = table_header_color_label(wb, sh_idx, sh, t).unwrap_or_default().to_ascii_lowercase();
         let (items, categories) = extract_table_items_and_categories(sh, t);
 
         if wants_merged
@@ -4454,7 +4939,10 @@ fn resolve_table_selector(
         {
             score += 120;
         }
-        if wants_copied && prov.is_some_and(|p| p.origin.to_ascii_lowercase().contains("copied")) {
+        if wants_copied && prov.is_some_and(|p| {
+            let orig = p.origin.to_ascii_lowercase();
+            orig.contains("copied") || orig.contains("derived")
+        }) {
             score += 110;
         }
         if wants_latest && max_turn > 0 && prov.is_some_and(|p| p.last_turn == max_turn) {
@@ -4511,6 +4999,16 @@ fn workbook_tables_json_on_app(app: &SheetApp) -> Value {
     };
     let active_idx = doc.wb.active_sheet();
     let active_name = doc.wb.sheet(active_idx).map(|s| s.name.clone()).unwrap_or_default();
+    let active_uid = doc.wb.sheet(active_idx).map(|s| s.uid.get());
+    let prev_info: Option<(u64, String)> = app
+        .ai_agent
+        .previous_active_sheet
+        .as_ref()
+        .and_then(|(prev_uid, _)| doc.wb.sheets.iter().find(|s| s.uid.get() == *prev_uid && Some(s.uid.get()) != active_uid))
+        .map(|s| (s.uid.get(), s.name.clone()));
+    let prev_uid_opt = prev_info.as_ref().map(|(u, _)| *u);
+    let prev_name_opt = prev_info.map(|(_, n)| n);
+
     let mut sheets_out = Vec::with_capacity(doc.wb.sheets.len());
     for (idx, sh) in doc.wb.sheets.iter().enumerate() {
         let uid = sh.uid.get();
@@ -4522,9 +5020,10 @@ fn workbook_tables_json_on_app(app: &SheetApp) -> Value {
                 let data_rows = if t.data_end_row >= t.data_start_row { (t.data_end_row - t.data_start_row + 1) as usize } else { 0 };
                 let title = (!t.name.eq_ignore_ascii_case(&format!("Table {}", t.index))).then(|| t.name.clone());
                 let position = table_spatial_position(t, &indicators);
-                let header_color = table_header_color_label(&doc.wb, sh, t);
+                let header_color = table_header_color_label(&doc.wb, idx, sh, t);
                 let (sample_items, categories) = extract_table_items_and_categories(sh, t);
                 let prov = find_matching_provenance(&app.ai_agent.table_provenance, uid, t.range);
+                let ft = if t.is_formal { sh.tables.iter().find(|ft| ft.range == t.range) } else { None };
                 json!({
                     "index": t.index,
                     "id": format!("Table {}", t.index),
@@ -4535,6 +5034,8 @@ fn workbook_tables_json_on_app(app: &SheetApp) -> Value {
                     "sheetRange": format!("{quoted_sh}!{}", t.range.a1()),
                     "position": position,
                     "headerColor": header_color,
+                    "formalName": ft.map(|f| f.name.as_str()),
+                    "tableStyle": ft.map(|f| f.style.as_str()),
                     "headerRow": t.header_row.map(|r| r + 1),
                     "dataStartRow": t.data_start_row + 1,
                     "dataEndRow": t.data_end_row + 1,
@@ -4551,19 +5052,78 @@ fn workbook_tables_json_on_app(app: &SheetApp) -> Value {
                 })
             })
             .collect();
+        let charts_json: Vec<Value> = sh
+            .charts
+            .iter()
+            .map(|ch| {
+                json!({
+                    "id": ch.id,
+                    "type": format!("{:?}", ch.kind),
+                    "title": ch.title,
+                    "at": ch.anchor.cell.a1(),
+                })
+            })
+            .collect();
+        let pivots_json: Vec<Value> = sh
+            .pivots
+            .iter()
+            .map(|pv| {
+                json!({
+                    "name": pv.name,
+                    "source": pv.source,
+                    "at": pv.anchor.a1(),
+                })
+            })
+            .collect();
+        let objects_count = sh.shapes.len() + sh.images.len() + sh.slicers.len() + sh.sparklines.len();
         sheets_out.push(json!({
             "index": idx,
             "uid": uid,
             "name": sh.name,
             "active": idx == active_idx,
+            "previousActive": prev_uid_opt == Some(uid),
             "usedRange": sh.used_range().map(|r| r.a1()),
             "tables": tables_json,
+            "charts": charts_json,
+            "pivots": pivots_json,
+            "objectsCount": objects_count,
+            "autofilter": sh.autofilter.as_ref().map(|af| af.range.a1()),
+            "frozen": sh.freeze.is_some(),
         }));
     }
+
+    let ledger_start = app.ai_agent.action_ledger.len().saturating_sub(12);
+    let action_ledger_json: Vec<Value> = app.ai_agent.action_ledger[ledger_start..]
+        .iter()
+        .map(|rec| {
+            let live_sheet = rec
+                .sheet_uid
+                .and_then(|u| doc.wb.sheets.iter().find(|s| s.uid.get() == u))
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| rec.sheet_fallback.clone());
+            let live_src = rec
+                .source_sheet_uid
+                .and_then(|u| doc.wb.sheets.iter().find(|s| s.uid.get() == u))
+                .map(|s| s.name.clone())
+                .or_else(|| rec.source_sheet_fallback.clone());
+            json!({
+                "turn": rec.turn,
+                "prompt": rec.prompt,
+                "tool": rec.tool,
+                "sheet": live_sheet,
+                "sourceSheet": live_src,
+                "range": rec.range,
+                "detail": rec.detail,
+            })
+        })
+        .collect();
+
     json!({
         "workbook": doc.title,
         "activeSheet": active_name,
         "activeIndex": active_idx,
+        "previousActiveSheet": prev_name_opt,
+        "actionLedger": action_ledger_json,
         "sheets": sheets_out,
     })
 }
@@ -4602,6 +5162,7 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
         label: String,
         src_range: RangeRef,
         src_origin: Option<String>,
+        formal_table: Option<gridcraft_engine::model::Table>,
         cells: Vec<(u32, u32, gridcraft_engine::model::Cell)>,
         col_widths: Vec<(u32, f32)>,
         row_heights: Vec<(u32, f32)>,
@@ -4629,14 +5190,25 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
                 format!("source sheet `{name}` not found. Available sheets: {}", avail.join(", "))
             })?,
             None => {
-                // If copying onto the currently active sheet and it is empty, automatically pick the first other sheet that has tables.
-                let active_empty = wb.sheet(active_idx).and_then(|s| s.used_range()).is_none();
-                if active_empty && dst_idx == active_idx {
-                    wb.sheets
-                        .iter()
-                        .enumerate()
-                        .find(|(i, s)| *i != active_idx && !detect_sheet_table_indicators(s).is_empty())
-                        .map(|(i, _)| i)
+                // If copying onto an empty active sheet, prefer `previous_active_sheet` (the sheet the
+                // user was just on before switching/adding), then fall back to the first sheet with tables.
+                let dst_empty = wb.sheet(dst_idx).and_then(|s| s.used_range()).is_none();
+                if dst_empty {
+                    let prev_idx = app
+                        .ai_agent
+                        .previous_active_sheet
+                        .as_ref()
+                        .and_then(|(prev_uid, _)| wb.sheets.iter().position(|s| s.uid.get() == *prev_uid))
+                        .filter(|&i| i != dst_idx && wb.sheet(i).and_then(|s| s.used_range()).is_some());
+                    prev_idx
+                        .or_else(|| {
+                            wb.sheets
+                                .iter()
+                                .enumerate()
+                                .find(|(i, s)| *i != dst_idx && !detect_sheet_table_indicators(s).is_empty())
+                                .map(|(i, _)| i)
+                        })
+                        .or_else(|| wb.sheets.iter().enumerate().find(|(i, s)| *i != dst_idx && s.used_range().is_some()).map(|(i, _)| i))
                         .unwrap_or(active_idx)
                 } else {
                     active_idx
@@ -4745,7 +5317,8 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
                         && m.end.col <= src_range.end.col
                 })
                 .collect();
-            blocks.push(CopiedBlock { label, src_range, src_origin, cells, col_widths, row_heights, merges });
+            let formal_table = src_sh.tables.iter().find(|ft| ft.range == src_range).cloned();
+            blocks.push(CopiedBlock { label, src_range, src_origin, formal_table, cells, col_widths, row_heights, merges });
         }
 
         (src_sh.name.clone(), dst_idx, dst_uid, dst_sh.name.clone(), dst_was_non_empty, dst_idx == active_idx, start_anchor, blocks)
@@ -4758,6 +5331,35 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
     {
         let doc = app.session.doc_mut().map_err(|e| e.to_string())?;
         let wb = Arc::make_mut(&mut doc.wb);
+        let mut reserved_names: Vec<String> = wb
+            .sheets
+            .iter()
+            .flat_map(|s| s.tables.iter().map(|t| t.name.to_ascii_lowercase()))
+            .chain(wb.names.iter().map(|n| n.name.to_ascii_lowercase()))
+            .collect();
+        let mut next_tbl_n = 1usize;
+        let cloned_meta: Vec<Option<(_, String)>> = blocks
+            .iter()
+            .map(|blk| {
+                blk.formal_table.as_ref().map(|ft| {
+                    let id = wb.next_object_id();
+                    let base = ft.name.trim();
+                    let candidate = if !base.is_empty() && !reserved_names.contains(&base.to_ascii_lowercase()) {
+                        base.to_string()
+                    } else {
+                        loop {
+                            let cand = format!("Table{next_tbl_n}");
+                            next_tbl_n += 1;
+                            if !reserved_names.contains(&cand.to_ascii_lowercase()) {
+                                break cand;
+                            }
+                        }
+                    };
+                    reserved_names.push(candidate.to_ascii_lowercase());
+                    (id, candidate)
+                })
+            })
+            .collect();
         let Some(dst_sh) = wb.sheet_mut(dst_sheet_idx) else {
             if let Some(tok) = group_token {
                 let _ = app.session.group_end(tok);
@@ -4767,7 +5369,7 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
 
         let mut cursor_row = start_anchor.row;
         let mut cursor_col = start_anchor.col;
-        for blk in &blocks {
+        for (blk, tbl_meta) in blocks.iter().zip(cloned_meta.iter()) {
             let dr = i64::from(cursor_row) - i64::from(blk.src_range.start.row);
             let dc = i64::from(cursor_col) - i64::from(blk.src_range.start.col);
             for (r_off, c_off, orig_cell) in &blk.cells {
@@ -4805,6 +5407,17 @@ fn copy_tables_on_app(app: &mut SheetApp, params: &Value) -> Result<Value, Strin
                 CellRef::new(cursor_row, cursor_col),
                 CellRef::new(cursor_row + blk.src_range.height().saturating_sub(1), cursor_col + blk.src_range.width().saturating_sub(1)),
             );
+            if let Some(ft_orig) = &blk.formal_table
+                && let Some((new_id, new_name)) = tbl_meta
+            {
+                let mut new_ft = ft_orig.clone();
+                new_ft.id = *new_id;
+                new_ft.name = new_name.clone();
+                new_ft.range = dst_range;
+                new_ft.filter.clear();
+                dst_sh.tables.retain(|t| !ranges_intersect(t.range, dst_range));
+                dst_sh.tables.push(new_ft);
+            }
             copied_ranges.push((dst_range, blk.label.clone(), blk.src_origin.clone()));
             copied_summary.push(json!({
                 "table": blk.label,
@@ -4888,9 +5501,21 @@ fn is_summary_row_on_sheet(sh: &gridcraft_engine::model::Sheet, row: u32, c0: u3
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn capture_table_blueprint_from_app(app: &SheetApp) -> Option<TableStyleBlueprint> {
-    let doc = app.session.doc().ok()?;
-    let sh = doc.wb.sheet(doc.wb.active_sheet())?;
+fn capture_table_blueprints_from_app(app: &SheetApp) -> std::collections::HashMap<u64, TableStyleBlueprint> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(doc) = app.session.doc() else {
+        return map;
+    };
+    for sh in &doc.wb.sheets {
+        if let Some(bp) = capture_table_blueprint_on_sheet(doc, sh) {
+            map.insert(sh.uid.get(), bp);
+        }
+    }
+    map
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn capture_table_blueprint_on_sheet(doc: &gridcraft_engine::DocState, sh: &gridcraft_engine::model::Sheet) -> Option<TableStyleBlueprint> {
     let blocks = find_sheet_table_blocks(sh);
     let &(orig_range, formal_totals, ft_idx) = blocks.first()?;
 
@@ -5102,18 +5727,26 @@ fn shift_row_formula(formula_text: &str, from_row: u32, to_row: u32) -> String {
 /// 100% of rows and columns match Table 1's font, fill, border, alignment, numberFormat, formulas,
 /// conditional formatting, and sparklines!
 #[cfg(not(target_arch = "wasm32"))]
-fn apply_table_blueprint_on_app(app: &mut SheetApp, merge_requested: bool) -> bool {
-    let Some(bp) = app.ai_agent.table_blueprint.clone() else {
+fn apply_table_blueprint_on_sheet(app: &mut SheetApp, active_idx: usize, merge_requested: bool) -> bool {
+    let sheet_uid = app.session.doc().ok().and_then(|d| d.wb.sheet(active_idx)).map(|s| s.uid.get());
+    let Some(bp) = sheet_uid.and_then(|u| app.ai_agent.table_blueprints.get(&u).cloned()) else {
         return false;
     };
     let Ok(doc) = app.session.doc_mut() else {
         return false;
     };
     let wb = Arc::make_mut(&mut doc.wb);
-    let active_idx = wb.active_sheet();
     let Some(sh) = wb.sheet(active_idx) else {
         return false;
     };
+    let formal_restyled = match (&bp.formal_table, sh.tables.first()) {
+        (Some(old), Some(cur)) => old.style != cur.style,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if formal_restyled {
+        return false;
+    }
 
     let cell_has_val = |sheet: &gridcraft_engine::model::Sheet, r: u32, c: u32| -> bool {
         sheet.cell(CellRef::new(r, c)).is_some_and(|cell| !cell.value.is_empty() || cell.formula.is_some())
@@ -5637,7 +6270,12 @@ fn resolve_reconcile_table_blocks(sh: &gridcraft_engine::model::Sheet, written: 
 /// - Extends active `AutoFilter`, formal `Table`, and `CondFormat` ranges to cover the new rows.
 #[cfg(not(target_arch = "wasm32"))]
 fn reconcile_table_styles_on_app(app: &mut SheetApp, written_range: Option<RangeRef>) -> bool {
-    let bp_opt = app.ai_agent.table_blueprint.clone();
+    let bp_opt = app
+        .session
+        .doc()
+        .ok()
+        .and_then(|d| d.wb.sheet(d.wb.active_sheet()))
+        .and_then(|sh| app.ai_agent.table_blueprints.get(&sh.uid.get()).cloned());
     let Ok(doc) = app.session.doc_mut() else {
         return false;
     };
@@ -6124,8 +6762,10 @@ fn deep_clear_on_app(app: &mut SheetApp, range_opt: Option<RangeRef>) {
         doc.calc.recalc_all(wb);
         cleanup_orphaned_charts_on_app(app);
     } else {
+        let mut cleared_uid = None;
         if let Some(sh) = wb.sheet_mut(active_idx) {
             let uid = sh.uid;
+            cleared_uid = Some(uid.get());
             let name = sh.name.clone();
             let zoom = sh.zoom;
             let show_gridlines = sh.show_gridlines;
@@ -6142,7 +6782,9 @@ fn deep_clear_on_app(app: &mut SheetApp, range_opt: Option<RangeRef>) {
             doc.sheet_selections[active_idx] = gridcraft_engine::Selection::at(CellRef::default());
         }
         doc.calc.recalc_all(wb);
-        app.ai_agent.table_blueprint = None;
+        if let Some(u) = cleared_uid {
+            app.ai_agent.table_blueprints.remove(&u);
+        }
     }
 }
 
@@ -6328,6 +6970,9 @@ struct TurnContext {
     cleared_existing_charts: bool,
     tool_success_count: usize,
     tool_errors: Vec<String>,
+    /// Chronological records of successful mutating actions taken during this turn so the session's
+    /// `ActionLedger` tracks exact target/source sheets across future sheet switches & renames.
+    turn_actions: Vec<Value>,
     /// Full command-surface access for this turn: run exactly the command the model asked for and
     /// skip the legacy single-purpose shortcuts (raw chart inserts, automatic sheet wipes, post-turn
     /// re-formatting).
@@ -6345,6 +6990,7 @@ impl TurnContext {
             cleared_existing_charts: false,
             tool_success_count: 0,
             tool_errors: Vec::new(),
+            turn_actions: Vec::new(),
             full_tool_access,
             allow_ui_tools,
         }
@@ -6352,8 +6998,9 @@ impl TurnContext {
 }
 
 /// Format a compact, information-dense cross-sheet inventory of every sheet and its hidden semantic
-/// table metadata (title, spatial position, header color, columns, sample items, categories, and
-/// tracked origin/history) strictly for the LLM — nothing is rendered on the spreadsheet grid.
+/// table metadata (title, spatial position, header color, styles, columns, sample items, categories,
+/// tracked provenance/history, plus sheet charts/pivots/objects and the recent session action ledger)
+/// strictly for the LLM — nothing is rendered on the spreadsheet grid.
 #[cfg(not(target_arch = "wasm32"))]
 fn format_workbook_tables_digest(wb_tables: &Value) -> String {
     let Some(sheets) = wb_tables.get("sheets").and_then(Value::as_array) else {
@@ -6368,13 +7015,51 @@ fn format_workbook_tables_digest(wb_tables: &Value) -> String {
     for sh in sheets {
         let name = sh.get("name").and_then(Value::as_str).unwrap_or("Sheet");
         let active = sh.get("active").and_then(Value::as_bool).unwrap_or(false);
+        let prev_active = sh.get("previousActive").and_then(Value::as_bool).unwrap_or(false);
         let used = sh.get("usedRange").and_then(Value::as_str);
-        let active_tag = if active { " [ACTIVE]" } else { "" };
+        let active_tag = match (active, prev_active) {
+            (true, true) => " [ACTIVE] [PREVIOUS_ACTIVE]",
+            (true, false) => " [ACTIVE]",
+            (false, true) => " [PREVIOUS_ACTIVE]",
+            (false, false) => "",
+        };
         let used_tag = match used {
             Some(u) => format!("used: {u}"),
             None => "empty".to_string(),
         };
-        out.push_str(&format!("- Sheet \"{name}\"{active_tag} ({used_tag})\n"));
+        let mut sheet_extras: Vec<String> = Vec::new();
+        if let Some(charts) = sh.get("charts").and_then(Value::as_array)
+            && !charts.is_empty()
+        {
+            let titles: Vec<String> = charts
+                .iter()
+                .take(3)
+                .map(|c| {
+                    let ct = c.get("type").and_then(Value::as_str).unwrap_or("chart");
+                    let tt = c.get("title").and_then(Value::as_str).filter(|s| !s.is_empty());
+                    match tt {
+                        Some(title) => format!("{ct}:\"{title}\""),
+                        None => ct.to_string(),
+                    }
+                })
+                .collect();
+            sheet_extras.push(format!("charts={} [{}]", charts.len(), titles.join(", ")));
+        }
+        if let Some(pivots) = sh.get("pivots").and_then(Value::as_array)
+            && !pivots.is_empty()
+        {
+            sheet_extras.push(format!("pivots={}", pivots.len()));
+        }
+        if let Some(obj_cnt) = sh.get("objectsCount").and_then(Value::as_u64)
+            && obj_cnt > 0
+        {
+            sheet_extras.push(format!("objects={obj_cnt}"));
+        }
+        if let Some(af) = sh.get("autofilter").and_then(Value::as_str) {
+            sheet_extras.push(format!("filter={af}"));
+        }
+        let extra_suffix = if sheet_extras.is_empty() { String::new() } else { format!(" | {}", sheet_extras.join(", ")) };
+        out.push_str(&format!("- Sheet \"{name}\"{active_tag} ({used_tag}){extra_suffix}\n"));
         if let Some(tbls) = sh.get("tables").and_then(Value::as_array) {
             for t in tbls {
                 let label = t.get("displayLabel").and_then(Value::as_str).unwrap_or("Table");
@@ -6388,6 +7073,16 @@ fn format_workbook_tables_digest(wb_tables: &Value) -> String {
                     && pos != "only table"
                 {
                     meta_parts.push(format!("pos={pos}"));
+                }
+                if let Some(f_name) = t.get("formalName").and_then(Value::as_str)
+                    && !f_name.is_empty()
+                {
+                    meta_parts.push(format!("formalName={f_name}"));
+                }
+                if let Some(t_style) = t.get("tableStyle").and_then(Value::as_str)
+                    && !t_style.is_empty()
+                {
+                    meta_parts.push(format!("style={t_style}"));
                 }
                 if let Some(color) = t.get("headerColor").and_then(Value::as_str)
                     && !color.is_empty()
@@ -6424,27 +7119,69 @@ fn format_workbook_tables_digest(wb_tables: &Value) -> String {
             }
         }
     }
+    if let Some(ledger) = wb_tables.get("actionLedger").and_then(Value::as_array)
+        && !ledger.is_empty()
+    {
+        out.push_str("=== RECENT SESSION ACTION LEDGER (chronological; sheet names reflect any renames) ===\n");
+        for rec in ledger {
+            let turn = rec.get("turn").and_then(Value::as_u64).unwrap_or(0);
+            let prompt = rec.get("prompt").and_then(Value::as_str).unwrap_or("");
+            let tool = rec.get("tool").and_then(Value::as_str).unwrap_or("");
+            let sh = rec.get("sheet").and_then(Value::as_str).unwrap_or("");
+            let src = rec.get("sourceSheet").and_then(Value::as_str);
+            let rng = rec.get("range").and_then(Value::as_str);
+            let detail = rec.get("detail").and_then(Value::as_str).unwrap_or("");
+            let from_part = src.map(|s| format!(" from \"{s}\"")).unwrap_or_default();
+            let rng_part = rng.map(|r| format!(" range={r}")).unwrap_or_default();
+            let detail_part = if detail.is_empty() { String::new() } else { format!(" — {detail}") };
+            out.push_str(&format!("- Turn #{turn} (\"{prompt}\"): {tool} on sheet=\"{sh}\"{from_part}{rng_part}{detail_part}\n"));
+        }
+    }
     out
 }
 
-/// Inspect the live workbook and active sheet to detect all formal Excel tables AND 2D grid tables,
-/// classify every column (`Category`, `Numeric`, `Total`, `Rate`, `Id`), and build a coordinate-labelled grid table.
+/// Inspect the live workbook and a target worksheet (`target_sheet == None` defaults to the active
+/// sheet) to detect all formal Excel tables AND 2D grid tables, classify every column (`Category`,
+/// `Numeric`, `Total`, `Rate`, `Id`), and build a coordinate-labelled grid table.
 #[cfg(not(target_arch = "wasm32"))]
-fn detect_sheet_tables(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context) -> Option<SheetSnapshot> {
+fn detect_sheet_tables(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context, target_sheet: Option<&str>) -> Option<SheetSnapshot> {
     let doc_info = call_control(control_tx, ctx, "document.inspect", json!({})).ok()?;
     let wb_tables = call_control(control_tx, ctx, "ai.workbook_tables", json!({})).ok();
     let workbook_tables_digest = wb_tables.as_ref().map(format_workbook_tables_digest).unwrap_or_default();
     let wb_title = doc_info.get("title").and_then(Value::as_str).unwrap_or("Workbook").to_string();
     let active_idx = doc_info.get("activeSheet").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let selection = doc_info.get("selection").and_then(Value::as_str).unwrap_or("A1").to_string();
-    let active_cell = doc_info.get("activeCell").and_then(Value::as_str).unwrap_or("A1").to_string();
     let all_sheets = doc_info.get("sheets").and_then(Value::as_array).cloned().unwrap_or_default();
-    let active_sh_meta = all_sheets.get(active_idx).cloned().unwrap_or_else(|| json!({}));
-    let active_sheet = active_sh_meta.get("name").and_then(Value::as_str).unwrap_or("Sheet1").to_string();
-    let existing_charts = active_sh_meta.get("charts").and_then(Value::as_array).cloned().unwrap_or_default();
 
-    let raw_read = call_control(control_tx, ctx, "sheet.read", json!({})).ok()?;
-    let fmt_read = call_control(control_tx, ctx, "sheet.read", json!({"formatted": true})).ok();
+    let requested_sheet = target_sheet.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.trim_matches('\'').to_string());
+    let target_idx = if let Some(ref req) = requested_sheet {
+        all_sheets.iter().position(|s| s.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(req)))?
+    } else {
+        active_idx
+    };
+
+    let target_sh_meta = all_sheets.get(target_idx).cloned().unwrap_or_else(|| json!({}));
+    let active_sheet = target_sh_meta.get("name").and_then(Value::as_str).unwrap_or("Sheet1").to_string();
+    let existing_charts = target_sh_meta.get("charts").and_then(Value::as_array).cloned().unwrap_or_default();
+    let (selection, active_cell) = if target_idx == active_idx {
+        (
+            doc_info.get("selection").and_then(Value::as_str).unwrap_or("A1").to_string(),
+            doc_info.get("activeCell").and_then(Value::as_str).unwrap_or("A1").to_string(),
+        )
+    } else {
+        ("A1".to_string(), "A1".to_string())
+    };
+
+    let raw_params = if requested_sheet.is_some() && target_idx != active_idx {
+        json!({"sheet": active_sheet})
+    } else {
+        json!({})
+    };
+    let mut fmt_params = raw_params.clone();
+    if let Some(obj) = fmt_params.as_object_mut() {
+        obj.insert("formatted".into(), json!(true));
+    }
+    let raw_read = call_control(control_tx, ctx, "sheet.read", raw_params).ok()?;
+    let fmt_read = call_control(control_tx, ctx, "sheet.read", fmt_params).ok();
 
     let used_range_str = raw_read.get("range").and_then(Value::as_str);
     let Some(used_str) = used_range_str else {
@@ -6496,11 +7233,11 @@ fn detect_sheet_tables(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::
     };
 
     // 1. Prefer true 2D table indicators from `ai.workbook_tables` (correctly separates side-by-side
-    //    AND vertically stacked tables as Table 1, Table 2, …).
+    //    AND vertically stacked tables as Table 1, Table 2, …) for the requested/active sheet.
     let mut table_specs: Vec<(String, RangeRef, bool)> = Vec::new();
     if let Some(sheets) = wb_tables.as_ref().and_then(|v| v.get("sheets")).and_then(Value::as_array)
-        && let Some(active_entry) = sheets.iter().find(|s| s.get("active").and_then(Value::as_bool) == Some(true))
-        && let Some(tbls) = active_entry.get("tables").and_then(Value::as_array)
+        && let Some(target_entry) = sheets.iter().find(|s| s.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(&active_sheet)))
+        && let Some(tbls) = target_entry.get("tables").and_then(Value::as_array)
     {
         for t in tbls {
             let label = t.get("displayLabel").or_else(|| t.get("name")).and_then(Value::as_str).unwrap_or("Table").to_string();
@@ -6515,7 +7252,7 @@ fn detect_sheet_tables(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::
 
     // Fallback when `ai.workbook_tables` is unavailable: use formal tables from `document.inspect`.
     if table_specs.is_empty()
-        && let Some(formal_tables) = active_sh_meta.get("tables").and_then(Value::as_array)
+        && let Some(formal_tables) = target_sh_meta.get("tables").and_then(Value::as_array)
     {
         for ft in formal_tables {
             let name = ft.get("name").and_then(Value::as_str).unwrap_or("Table").to_string();
@@ -6959,7 +7696,7 @@ fn format_sheet_events_banner(sheet_events: &[String], active_sheet: &str) -> St
         out.push('\n');
     }
     out.push_str(&format!(
-        "Current active sheet is \"{active_sheet}\". Always act on \"{active_sheet}\" unless the user asks to read/copy from another sheet by its current name.\n\n"
+        "Current viewport sheet is \"{active_sheet}\". Default to \"{active_sheet}\" for fresh commands, EXCEPT when the user refers to a table, chart, or item created, copied, or edited earlier on another sheet (e.g. \"yang baru disalin tadi\", \"tabel barusan\", \"sheet sebelumnya\") — resolve the target sheet from RECENT SESSION ACTION LEDGER & HIDDEN TABLE METADATA and pass `sheet: \"<TargetSheet>\"` directly without switching tabs unless asked.\n\n"
     ));
     out
 }
@@ -7069,7 +7806,7 @@ fn build_adaptive_workbook_context(
     compact: bool,
     sheet_events: &[String],
 ) -> (String, bool, bool, String) {
-    let Some(snap) = detect_sheet_tables(control_tx, ctx) else {
+    let Some(snap) = detect_sheet_tables(control_tx, ctx, None) else {
         return ("=== LIVE WORKBOOK CONTEXT ===\n(Could not read workbook state)\n".into(), true, false, "Sheet1".into());
     };
     let is_empty = snap.used_range.is_none();
@@ -7187,8 +7924,13 @@ fn prompt_wants_merge_tables(prompt: &str) -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn finalize_turn_table_metadata(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context, turn_ctx: &TurnContext) {
-    if turn_ctx.tool_success_count > 0 {
-        let _ = call_control(control_tx, ctx, "ai.record_turn_table_metadata", json!({"prompt": turn_ctx.user_prompt}));
+    if turn_ctx.tool_success_count > 0 || !turn_ctx.turn_actions.is_empty() {
+        let _ = call_control(
+            control_tx,
+            ctx,
+            "ai.record_turn_table_metadata",
+            json!({"prompt": turn_ctx.user_prompt, "actions": turn_ctx.turn_actions}),
+        );
     }
 }
 
@@ -7542,15 +8284,44 @@ fn smart_insert_chart(
     args: &Value,
     turn_ctx: &mut TurnContext,
 ) -> Result<Value, String> {
-    let exec = |cmd: &str, p: Value| call_control(control_tx, ctx, "engine.execute", json!({"command": cmd, "params": p}));
+    let empty_map = Map::new();
+    let a = args.as_object().unwrap_or(&empty_map);
+    let raw_range = a
+        .get("range")
+        .or_else(|| a.get("data_range"))
+        .or_else(|| a.get("source"))
+        .or_else(|| a.get("dataRange"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let range_sheet_prefix = raw_range.split([',', ';']).next().and_then(|part| split_sheet(part.trim()).0);
+    let sheet_opt = a
+        .get("sheet")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_matches('\'').to_string())
+        .or(range_sheet_prefix);
 
-    // Synchronize merged/expanded table formatting with Table 1 BEFORE reading the table for charting!
-    let _ = call_control(control_tx, ctx, "ai.sync_table_format", json!({"merge_requested": prompt_wants_merge_tables(&turn_ctx.user_prompt)}));
+    let exec = |cmd: &str, p: Value| {
+        if let Some(ref sh_name) = sheet_opt {
+            call_control(control_tx, ctx, "ai.exec_scoped", json!({"sheet": sh_name, "command": cmd, "params": p}))
+        } else {
+            call_control(control_tx, ctx, "engine.execute", json!({"command": cmd, "params": p}))
+        }
+    };
 
-    // 1. Clear leftover charts before the first chart of a "make ... charts" request
+    // Synchronize merged/expanded table formatting on the target sheet BEFORE reading the table for charting!
+    let _ = call_control(
+        control_tx,
+        ctx,
+        "ai.sync_table_format",
+        json!({"sheet": sheet_opt, "merge_requested": prompt_wants_merge_tables(&turn_ctx.user_prompt)}),
+    );
+
+    // 1. Clear leftover charts on the target sheet before the first chart of a "make ... charts" request
     if !turn_ctx.cleared_existing_charts && !prompt_wants_append_chart(&turn_ctx.user_prompt) {
         turn_ctx.cleared_existing_charts = true;
-        if let Some(snap) = detect_sheet_tables(control_tx, ctx) {
+        if let Some(snap) = detect_sheet_tables(control_tx, ctx, sheet_opt.as_deref()) {
             for ch in &snap.existing_charts {
                 if let Some(id) = ch.get("id").and_then(Value::as_u64) {
                     let _ = exec("chart.delete", json!({"chart": id}));
@@ -7559,18 +8330,24 @@ fn smart_insert_chart(
         }
     }
 
-    let snap = detect_sheet_tables(control_tx, ctx).ok_or_else(|| "Failed to read sheet data to create chart.".to_string())?;
-    let Some(table) = snap.tables.first() else {
-        return Err("No table or data found on the active sheet to visualize.".into());
+    let snap =
+        detect_sheet_tables(control_tx, ctx, sheet_opt.as_deref()).ok_or_else(|| "Failed to read target sheet data to create chart.".to_string())?;
+    let table = if let Some(tbl_sel) = a.get("table").filter(|v| !v.is_null())
+        && let Some(r_str) = resolve_semantic_range(control_tx, ctx, None, sheet_opt.as_deref(), Some(tbl_sel), false)
+        && let Some(parsed_r) = RangeRef::parse(split_sheet(&r_str).1)
+    {
+        snap.tables.iter().find(|t| ranges_intersect(t.full_range, parsed_r)).or_else(|| snap.tables.first())
+    } else {
+        snap.tables.first()
+    };
+    let Some(table) = table else {
+        return Err(format!("No table or data found on `{}` to visualize.", snap.active_sheet));
     };
 
     let plan = build_comparison_visual_plan(table);
     if plan.is_empty() {
-        return Err("The table on the active sheet has no numeric columns to visualize.".into());
+        return Err(format!("The table on `{}` has no numeric columns to visualize.", snap.active_sheet));
     }
-
-    let empty_map = Map::new();
-    let a = args.as_object().unwrap_or(&empty_map);
 
     let raw_type = a
         .get("type")
@@ -7587,15 +8364,6 @@ fn smart_insert_chart(
     }
 
     let raw_title = a.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Chart Title"));
-
-    // Determine which columns of `table` the AI requested (via `range`, `columns`, or `title`)
-    let raw_range = a
-        .get("range")
-        .or_else(|| a.get("data_range"))
-        .or_else(|| a.get("source"))
-        .or_else(|| a.get("dataRange"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
 
     let cat_col_default = table
         .columns
@@ -7814,6 +8582,7 @@ fn smart_insert_chart(
     });
 
     Ok(json!({
+        "sheet": snap.active_sheet,
         "chart": insert_res.get("chart"),
         "type": req_type,
         "range": multi_range_str,
@@ -7850,7 +8619,7 @@ fn ensure_post_turn_consistency(
     }
 
     if prompt_wants_delete_charts(&turn_ctx.user_prompt) {
-        if let Some(snap) = detect_sheet_tables(control_tx, ctx) {
+        if let Some(snap) = detect_sheet_tables(control_tx, ctx, None) {
             for ch in &snap.existing_charts {
                 if let Some(id) = ch.get("id").and_then(Value::as_u64) {
                     let _ = call_control(control_tx, ctx, "engine.execute", json!({"command": "chart.delete", "params": {"chart": id}}));
@@ -7918,27 +8687,76 @@ fn fetch_command_catalog(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui
     }
 }
 
-/// Resolve semantic range tokens (`""`, `"table"`, `"header"`, `"totals"`) against the active sheet
-/// so SLMs and LLMs do not need to guess cell coordinates.
+/// Extract an explicit target worksheet from `sheet` parameter or from a `Sheet!Range` prefix
+/// (returns `None` for sheet-level management tools or destinationless copy parameters).
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_explicit_target_sheet(tool_name: &str, a: &Map<String, Value>) -> Option<String> {
+    if matches!(tool_name, "manage_sheets" | "copy_table" | "copy_tables" | "undo" | "redo") {
+        return None;
+    }
+    if let Some(sh) = a.get("sheet").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(sh.trim_matches('\'').to_string());
+    }
+    for key in ["range", "cell", "location", "destination"] {
+        if let Some(val) = a.get(key).and_then(Value::as_str)
+            && let Some((pref, _)) = val.split([',', ';']).next().and_then(|part| split_sheet(part.trim()).0.map(|s| (s, ())))
+        {
+            return Some(pref);
+        }
+    }
+    None
+}
+
+/// Resolve semantic range tokens (`""`, `"table"`, `"header"`, `"totals"`) against a target
+/// worksheet (default: active sheet) and optional `table` selector so SLMs and LLMs can operate
+/// cleanly across sheets without guessing coordinates.
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_semantic_range(
     control_tx: &Option<Sender<ControlRequest>>,
     ctx: &egui::Context,
     raw: Option<&str>,
+    target_sheet: Option<&str>,
+    table_sel: Option<&Value>,
     exclude_totals: bool,
 ) -> Option<String> {
     let trimmed = raw.map(str::trim).unwrap_or("");
-    if !trimmed.is_empty()
+    let (prefix, body) = split_sheet(trimmed);
+    let body = body.trim();
+    if !body.is_empty()
         && !matches!(
-            trimmed.to_ascii_lowercase().as_str(),
+            body.to_ascii_lowercase().as_str(),
             "auto" | "table" | "used" | "active" | "selection" | "header" | "headers" | "total" | "totals"
         )
     {
-        return Some(trimmed.to_string());
+        return Some(body.to_string());
     }
-    let snap = detect_sheet_tables(control_tx, ctx)?;
-    let keyword = trimmed.to_ascii_lowercase();
-    if let Some(table) = snap.tables.first() {
+    let eff_sheet = target_sheet.map(str::trim).filter(|s| !s.is_empty()).or(prefix.as_deref());
+    let snap = detect_sheet_tables(control_tx, ctx, eff_sheet)?;
+    let keyword = body.to_ascii_lowercase();
+
+    let picked_table = if let Some(sel) = table_sel.filter(|v| !v.is_null()) {
+        let by_idx = sel.as_u64().and_then(|n| {
+            let p1 = format!("Table {n}");
+            let p2 = format!("Table {n} ");
+            snap.tables
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(&p1) || t.name.starts_with(&p2))
+                .or_else(|| snap.tables.get((n as usize).saturating_sub(1)))
+        });
+        by_idx.or_else(|| {
+            sel.as_str().map(str::trim).filter(|s| !s.is_empty()).and_then(|s| {
+                let low = s.to_ascii_lowercase();
+                snap.tables
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(s) || t.full_range.a1().eq_ignore_ascii_case(s) || t.name.to_ascii_lowercase().contains(&low))
+            })
+        })
+        .or_else(|| snap.tables.first())
+    } else {
+        snap.tables.first()
+    };
+
+    if let Some(table) = picked_table {
         let start_col = col_to_letters(table.full_range.start.col);
         let end_col = col_to_letters(table.full_range.end.col);
         match keyword.as_str() {
@@ -7950,10 +8768,10 @@ fn resolve_semantic_range(
                 let tr = table.totals_row.unwrap_or(table.full_range.end.row) + 1;
                 return Some(format!("{start_col}{tr}:{end_col}{tr}"));
             }
-            "selection" if snap.selection.contains(':') => return Some(snap.selection),
+            "selection" if eff_sheet.is_none() && snap.selection.contains(':') => return Some(snap.selection),
             _ => {}
         }
-        if keyword.is_empty() && snap.selection.contains(':') {
+        if keyword.is_empty() && eff_sheet.is_none() && table_sel.is_none() && snap.selection.contains(':') {
             return Some(snap.selection);
         }
         let top_r = table.header_row.unwrap_or(table.data_start_row) + 1;
@@ -7964,16 +8782,16 @@ fn resolve_semantic_range(
 }
 
 /// Resolve a model-supplied column identifier (either a column letter `"C"` or a header name like
-/// `"Total"` / `"Harga"` / `"Price"`) to a column letter on the active table.
+/// `"Total"` / `"Harga"` / `"Price"`) to a column letter on the targeted sheet's table.
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_column_identifier(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context, raw_col: &str) -> String {
+fn resolve_column_identifier(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context, raw_col: &str, target_sheet: Option<&str>) -> String {
     let trimmed = raw_col.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     if trimmed.len() <= 3 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
         // Check if a header actually has that exact short name (e.g. "ID" or "Qty"); otherwise keep column letters uppercase.
-        if let Some(snap) = detect_sheet_tables(control_tx, ctx)
+        if let Some(snap) = detect_sheet_tables(control_tx, ctx, target_sheet)
             && let Some(table) = snap.tables.first()
             && let Some(hit) = table.columns.iter().find(|c| c.header.eq_ignore_ascii_case(trimmed))
         {
@@ -7981,7 +8799,7 @@ fn resolve_column_identifier(control_tx: &Option<Sender<ControlRequest>>, ctx: &
         }
         return trimmed.to_ascii_uppercase();
     }
-    if let Some(snap) = detect_sheet_tables(control_tx, ctx)
+    if let Some(snap) = detect_sheet_tables(control_tx, ctx, target_sheet)
         && let Some(table) = snap.tables.first()
     {
         if let Some(exact) = table.columns.iter().find(|c| c.header.eq_ignore_ascii_case(trimmed)) {
@@ -8076,9 +8894,66 @@ fn execute_mcp_tool(
     args: &Value,
     turn_ctx: &mut TurnContext,
 ) -> Result<Value, String> {
+    let res = execute_mcp_tool_inner(control_tx, ctx, name, args, turn_ctx)?;
+    if !is_read_or_discovery_tool(name) && name != "ui_control" {
+        let empty = Map::new();
+        let a = args.as_object().unwrap_or(&empty);
+        let sheet_from_res = if matches!(name, "copy_table" | "copy_tables") {
+            res.get("targetSheet").and_then(Value::as_str).map(str::to_string)
+        } else if name == "manage_sheets" {
+            res.get("sheet")
+                .or_else(|| res.get("name"))
+                .or_else(|| a.get("to"))
+                .or_else(|| a.get("name"))
+                .or_else(|| a.get("sheet"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim_matches('\'').to_string())
+        } else {
+            res.get("sheet").and_then(Value::as_str).map(str::to_string).or_else(|| extract_explicit_target_sheet(name, a))
+        };
+        let src_sheet = if matches!(name, "copy_table" | "copy_tables") {
+            res.get("sourceSheet").and_then(Value::as_str).map(str::to_string)
+        } else {
+            None
+        };
+        let range_str = res
+            .get("range")
+            .or_else(|| a.get("range"))
+            .or_else(|| a.get("cell"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        turn_ctx.turn_actions.push(json!({
+            "tool": name,
+            "sheet": sheet_from_res,
+            "sourceSheet": src_sheet,
+            "range": range_str,
+            "detail": humanize_tool_done(name, args, &res),
+        }));
+    }
+    Ok(res)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn execute_mcp_tool_inner(
+    control_tx: &Option<Sender<ControlRequest>>,
+    ctx: &egui::Context,
+    name: &str,
+    args: &Value,
+    turn_ctx: &mut TurnContext,
+) -> Result<Value, String> {
     let empty = Map::new();
     let a = args.as_object().unwrap_or(&empty);
+    let eff_sheet = extract_explicit_target_sheet(name, a);
     let exec = |cmd: &str, p: Value| call_control(control_tx, ctx, "engine.execute", json!({"command": cmd, "params": p}));
+    let exec_on = |sh: Option<&str>, cmd: &str, p: Value| {
+        if let Some(sheet_name) = sh {
+            call_control(control_tx, ctx, "ai.exec_scoped", json!({"sheet": sheet_name, "command": cmd, "params": p}))
+        } else {
+            call_control(control_tx, ctx, "engine.execute", json!({"command": cmd, "params": p}))
+        }
+    };
 
     match name {
         "inspect_workbook" => call_control(control_tx, ctx, "document.inspect", json!({})),
@@ -8096,20 +8971,25 @@ fn execute_mcp_tool(
                 if turn_ctx.full_tool_access {
                     // Blank values mean "clear these cells"; a plain write must not also wipe their
                     // formats, so use Clear Contents instead of the legacy deep clear.
-                    return exec("edit.clearContents", json!({"range": r_str}));
+                    return exec_on(eff_sheet.as_deref(), "edit.clearContents", json!({"range": r_str}));
                 }
-                return call_control(control_tx, ctx, "ai.deep_clear", json!({"range": r_str}));
+                return call_control(control_tx, ctx, "ai.deep_clear", json!({"range": r_str, "sheet": eff_sheet}));
             }
-            let res = exec("range.setValues", args.clone())?;
+            let mut res = exec_on(eff_sheet.as_deref(), "range.setValues", args.clone())?;
             let written_r = written_range_from_params(args).unwrap_or_default();
-            let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({"range": written_r}));
+            let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({"range": written_r, "sheet": eff_sheet}));
             if !turn_ctx.full_tool_access {
                 let _ = call_control(
                     control_tx,
                     ctx,
                     "ai.sync_table_format",
-                    json!({"merge_requested": prompt_wants_merge_tables(&turn_ctx.user_prompt)}),
+                    json!({"sheet": eff_sheet, "merge_requested": prompt_wants_merge_tables(&turn_ctx.user_prompt)}),
                 );
+            }
+            if let Some(ref sh) = eff_sheet
+                && let Some(obj) = res.as_object_mut()
+            {
+                obj.entry("sheet").or_insert_with(|| json!(sh));
             }
             Ok(res)
         }
@@ -8118,27 +8998,23 @@ fn execute_mcp_tool(
             if is_blank {
                 let c_str = a.get("cell").and_then(Value::as_str).unwrap_or("");
                 if turn_ctx.full_tool_access {
-                    return exec("edit.clearContents", json!({"range": c_str}));
+                    return exec_on(eff_sheet.as_deref(), "edit.clearContents", json!({"range": c_str}));
                 }
-                return call_control(control_tx, ctx, "ai.deep_clear", json!({"range": c_str}));
+                return call_control(control_tx, ctx, "ai.deep_clear", json!({"range": c_str, "sheet": eff_sheet}));
             }
-            let res = exec("cell.set", args.clone())?;
+            let mut res = exec_on(eff_sheet.as_deref(), "cell.set", args.clone())?;
             if let Some(cell_r) = written_range_from_params(args) {
-                let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({"range": cell_r}));
+                let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({"range": cell_r, "sheet": eff_sheet}));
+            }
+            if let Some(ref sh) = eff_sheet
+                && let Some(obj) = res.as_object_mut()
+            {
+                obj.entry("sheet").or_insert_with(|| json!(sh));
             }
             Ok(res)
         }
-        "get_cell" => exec("cell.get", args.clone()),
-        "create_table" => {
-            let mut p = args.clone();
-            if p.get("range").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty()
-                && let Some(resolved_r) = resolve_semantic_range(control_tx, ctx, None, false)
-                && let Some(obj) = p.as_object_mut()
-            {
-                obj.insert("range".into(), json!(resolved_r));
-            }
-            exec("insert.table", p)
-        }
+        "get_cell" => exec_on(eff_sheet.as_deref(), "cell.get", args.clone()),
+        "create_table" => call_control(control_tx, ctx, "ai.style_table", args.clone()),
         "insert_chart" => {
             // Normalize common LLM/SLM key aliases (`chart_type` / `kind` -> `type`).
             let mut normalized = args.clone();
@@ -8153,17 +9029,23 @@ fn execute_mcp_tool(
                 let mut p = crate::ai_tools::merge_command_params(norm_map);
                 let missing_range = p.get("range").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty();
                 if missing_range {
-                    // Range omitted (zero-coordinate-bias call): auto-bind the active table's category + numeric columns!
+                    // Range omitted (zero-coordinate-bias call): auto-bind the target table's category + numeric columns!
                     return smart_insert_chart(control_tx, ctx, &normalized, turn_ctx);
                 }
                 if p.get("at").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty()
-                    && let Some(snap) = detect_sheet_tables(control_tx, ctx)
+                    && let Some(snap) = detect_sheet_tables(control_tx, ctx, eff_sheet.as_deref())
                     && let Some(table) = snap.tables.first()
                     && let Some(obj) = p.as_object_mut()
                 {
                     obj.insert("at".into(), json!(dashboard_chart_anchor(table, snap.existing_charts.len())));
                 }
-                exec("insert.chart", p).map_err(|e| format!("command `insert.chart` failed: {e}"))
+                let mut res = exec_on(eff_sheet.as_deref(), "insert.chart", p).map_err(|e| format!("command `insert.chart` failed: {e}"))?;
+                if let Some(ref sh) = eff_sheet
+                    && let Some(obj) = res.as_object_mut()
+                {
+                    obj.entry("sheet").or_insert_with(|| json!(sh));
+                }
+                Ok(res)
             } else {
                 smart_insert_chart(control_tx, ctx, &normalized, turn_ctx)
             }
@@ -8172,18 +9054,18 @@ fn execute_mcp_tool(
         "clear_range" | "clear" | "clear_all" | "delete_all" => call_control(control_tx, ctx, "ai.deep_clear", args.clone()),
         "delete_chart" => {
             if let Some(cid) = a.get("chart").or_else(|| a.get("id")).and_then(Value::as_u64) {
-                let _ = exec("chart.delete", json!({"chart": cid}));
-            } else if let Some(snap) = detect_sheet_tables(control_tx, ctx) {
+                let _ = exec_on(eff_sheet.as_deref(), "chart.delete", json!({"chart": cid}));
+            } else if let Some(snap) = detect_sheet_tables(control_tx, ctx, eff_sheet.as_deref()) {
                 for ch in &snap.existing_charts {
                     if let Some(id) = ch.get("id").and_then(Value::as_u64) {
-                        let _ = exec("chart.delete", json!({"chart": id}));
+                        let _ = exec_on(eff_sheet.as_deref(), "chart.delete", json!({"chart": id}));
                     }
                 }
             }
             if !turn_ctx.full_tool_access {
-                let _ = call_control(control_tx, ctx, "ai.cleanup_orphaned_charts", json!({}));
+                let _ = call_control(control_tx, ctx, "ai.cleanup_orphaned_charts", json!({"sheet": eff_sheet}));
             }
-            Ok(json!({"deleted": true}))
+            Ok(json!({"deleted": true, "sheet": eff_sheet}))
         }
         "evaluate_formula" => {
             let f = a.get("formula").and_then(Value::as_str).ok_or("missing `formula`")?;
@@ -8192,11 +9074,24 @@ fn execute_mcp_tool(
             if let Some(c) = a.get("cell") {
                 p["cell"] = c.clone();
             }
-            exec("formulas.evaluate", p)
+            exec_on(eff_sheet.as_deref(), "formulas.evaluate", p)
         }
         "format_range" => {
-            let range = resolve_semantic_range(control_tx, ctx, a.get("range").and_then(Value::as_str), false)
-                .ok_or("missing `range` and active sheet is empty")?;
+            let range = resolve_semantic_range(
+                control_tx,
+                ctx,
+                a.get("range").and_then(Value::as_str),
+                eff_sheet.as_deref(),
+                a.get("table"),
+                false,
+            )
+            .ok_or_else(|| {
+                if let Some(ref s) = eff_sheet {
+                    format!("missing `range` and target sheet `{s}` is empty")
+                } else {
+                    "missing `range` and active sheet is empty".to_string()
+                }
+            })?;
             let r = json!(range);
             let mut batch: Vec<Value> = Vec::new();
             let mut applied = Vec::new();
@@ -8291,9 +9186,14 @@ fn execute_mcp_tool(
                 }
             }
             if !batch.is_empty() {
-                call_control(control_tx, ctx, "ai.batch_execute", json!({"commands": batch, "label": "Format Range", "stop_on_error": true}))?;
+                call_control(
+                    control_tx,
+                    ctx,
+                    "ai.batch_execute",
+                    json!({"commands": batch, "sheet": eff_sheet, "label": "Format Range", "stop_on_error": true}),
+                )?;
             }
-            Ok(json!({"range": range, "applied": applied}))
+            Ok(json!({"range": range, "sheet": eff_sheet, "applied": applied}))
         }
         "list_commands" => {
             let catalog = fetch_command_catalog(control_tx, ctx);
@@ -8324,6 +9224,25 @@ fn execute_mcp_tool(
             let raw = a.get("command").or_else(|| a.get("id")).or_else(|| a.get("command_id")).and_then(Value::as_str).unwrap_or("");
             let (resolved, _catalog) = resolve_requested_command(control_tx, ctx, raw)?;
             let params = crate::ai_tools::merge_command_params(a);
+            let cmd_sheet = if matches!(
+                resolved.as_str(),
+                "edit.undo"
+                    | "edit.redo"
+                    | "sheet.activate"
+                    | "sheet.rename"
+                    | "sheet.delete"
+                    | "sheet.move"
+                    | "sheet.copy"
+                    | "home.insertSheet"
+            ) {
+                None
+            } else {
+                eff_sheet.clone().or_else(|| {
+                    params
+                        .as_object()
+                        .and_then(|pm| extract_explicit_target_sheet(name, pm))
+                })
+            };
             if (resolved == "insert.chart" || resolved == "insert.recommendedCharts") && !turn_ctx.full_tool_access {
                 return smart_insert_chart(control_tx, ctx, &params, turn_ctx);
             }
@@ -8331,20 +9250,20 @@ fn execute_mcp_tool(
                 && matches!(resolved.as_str(), "edit.clear" | "edit.clearAll" | "edit.clearContents" | "edit.clearFormats" | "home.clear")
             {
                 let r_str = params.get("range").and_then(Value::as_str).unwrap_or("");
-                return call_control(control_tx, ctx, "ai.deep_clear", json!({"range": r_str, "all": r_str.is_empty()}));
+                return call_control(control_tx, ctx, "ai.deep_clear", json!({"range": r_str, "sheet": cmd_sheet, "all": r_str.is_empty()}));
             }
             let written_r = if matches!(resolved.as_str(), "range.setValues" | "cell.set") { written_range_from_params(&params) } else { None };
             let is_paste = matches!(resolved.as_str(), "edit.paste" | "home.paste" | "home.insertCopiedCells");
-            let res = exec(&resolved, params).map_err(|e| format!("command `{resolved}` failed: {e}"))?;
+            let res = exec_on(cmd_sheet.as_deref(), &resolved, params).map_err(|e| format!("command `{resolved}` failed: {e}"))?;
             if let Some(r_str) = written_r {
-                let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({"range": r_str}));
+                let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({"range": r_str, "sheet": cmd_sheet}));
             } else if is_paste {
-                let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({}));
+                let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({"sheet": cmd_sheet}));
             }
             if !turn_ctx.full_tool_access {
-                let _ = call_control(control_tx, ctx, "ai.cleanup_orphaned_charts", json!({}));
+                let _ = call_control(control_tx, ctx, "ai.cleanup_orphaned_charts", json!({"sheet": cmd_sheet}));
             }
-            Ok(json!({"command": resolved, "result": res}))
+            Ok(json!({"command": resolved, "sheet": cmd_sheet, "result": res}))
         }
         "execute_commands" => {
             let Some(items) = a.get("commands").and_then(Value::as_array) else {
@@ -8389,14 +9308,14 @@ fn execute_mcp_tool(
                     control_tx,
                     ctx,
                     "ai.batch_execute",
-                    json!({"commands": prepared, "stop_on_error": stop_on_error, "reconcile_writes": true, "label": "AI Batch"}),
+                    json!({"commands": prepared, "sheet": eff_sheet, "stop_on_error": stop_on_error, "reconcile_writes": true, "label": "AI Batch"}),
                 )?;
                 if let Some(arr) = batch_out.get("results").and_then(Value::as_array) {
                     results.extend(arr.iter().cloned());
                 }
             }
             let failed = results.iter().filter(|r| r.get("ok").and_then(Value::as_bool) != Some(true)).count();
-            Ok(json!({"ran": results.len(), "failed": failed, "results": results}))
+            Ok(json!({"ran": results.len(), "failed": failed, "sheet": eff_sheet, "results": results}))
         }
         "list_functions" => {
             let mut p = json!({});
@@ -8422,8 +9341,15 @@ fn execute_mcp_tool(
         }
         "sort_range" => {
             let mut p = json!({});
-            let resolved_range = resolve_semantic_range(control_tx, ctx, a.get("range").and_then(Value::as_str), true);
-            if let Some(r_str) = resolved_range {
+            let resolved_range = resolve_semantic_range(
+                control_tx,
+                ctx,
+                a.get("range").and_then(Value::as_str),
+                eff_sheet.as_deref(),
+                a.get("table"),
+                true,
+            );
+            if let Some(ref r_str) = resolved_range {
                 p["range"] = json!(r_str);
             }
             if let Some(keys) = a.get("keys").and_then(Value::as_array) {
@@ -8433,11 +9359,11 @@ fn execute_mcp_tool(
                         if let Some(obj) = k.as_object() {
                             let mut copy = obj.clone();
                             if let Some(col_str) = obj.get("column").and_then(Value::as_str) {
-                                copy.insert("column".into(), json!(resolve_column_identifier(control_tx, ctx, col_str)));
+                                copy.insert("column".into(), json!(resolve_column_identifier(control_tx, ctx, col_str, eff_sheet.as_deref())));
                             }
                             Value::Object(copy)
                         } else if let Some(s) = k.as_str() {
-                            json!(resolve_column_identifier(control_tx, ctx, s))
+                            json!(resolve_column_identifier(control_tx, ctx, s, eff_sheet.as_deref()))
                         } else {
                             k.clone()
                         }
@@ -8445,29 +9371,61 @@ fn execute_mcp_tool(
                     .collect();
                 p["keys"] = Value::Array(mapped_keys);
                 p["header"] = json!(a.get("header").and_then(Value::as_bool).unwrap_or(true));
-                return exec("data.sort", p);
+                let mut res = exec_on(eff_sheet.as_deref(), "data.sort", p)?;
+                if let Some(obj) = res.as_object_mut() {
+                    if let Some(ref sh) = eff_sheet {
+                        obj.entry("sheet").or_insert_with(|| json!(sh));
+                    }
+                    if let Some(ref r_str) = resolved_range {
+                        obj.entry("range").or_insert_with(|| json!(r_str));
+                    }
+                }
+                return Ok(res);
             }
             if let Some(col_str) = a.get("column").and_then(Value::as_str) {
-                p["column"] = json!(resolve_column_identifier(control_tx, ctx, col_str));
+                p["column"] = json!(resolve_column_identifier(control_tx, ctx, col_str, eff_sheet.as_deref()));
             } else if let Some(column) = a.get("column") {
                 p["column"] = column.clone();
             }
             let descending = sort_order_is_descending(a);
             let command = if descending { "data.sortDescending" } else { "data.sortAscending" };
-            exec(command, p)
+            let mut res = exec_on(eff_sheet.as_deref(), command, p)?;
+            if let Some(obj) = res.as_object_mut() {
+                if let Some(ref sh) = eff_sheet {
+                    obj.entry("sheet").or_insert_with(|| json!(sh));
+                }
+                if let Some(ref r_str) = resolved_range {
+                    obj.entry("range").or_insert_with(|| json!(r_str));
+                }
+            }
+            Ok(res)
         }
         "filter_range" | "filter" => {
             let wants_clear = a.get("clear").and_then(Value::as_bool) == Some(true);
             if wants_clear && a.get("column").is_none() {
-                return exec("data.clearFilter", json!({}));
+                let mut res = exec_on(eff_sheet.as_deref(), "data.clearFilter", json!({}))?;
+                if let Some(ref sh) = eff_sheet
+                    && let Some(obj) = res.as_object_mut()
+                {
+                    obj.entry("sheet").or_insert_with(|| json!(sh));
+                }
+                return Ok(res);
             }
             let mut p = json!({});
-            if let Some(r_str) = resolve_semantic_range(control_tx, ctx, a.get("range").and_then(Value::as_str), true) {
-                let _ = call_control(control_tx, ctx, "ai.ensure_filter", json!({"range": r_str}));
+            let resolved_range = resolve_semantic_range(
+                control_tx,
+                ctx,
+                a.get("range").and_then(Value::as_str),
+                eff_sheet.as_deref(),
+                a.get("table"),
+                true,
+            );
+            if let Some(ref r_str) = resolved_range {
+                let _ = call_control(control_tx, ctx, "ai.ensure_filter", json!({"range": r_str, "sheet": eff_sheet}));
                 p["range"] = json!(r_str);
             }
             if let Some(col_str) = a.get("column").and_then(Value::as_str) {
-                p["column"] = json!(resolve_column_identifier(control_tx, ctx, col_str));
+                p["column"] = json!(resolve_column_identifier(control_tx, ctx, col_str, eff_sheet.as_deref()));
             } else if let Some(col_v) = a.get("column") {
                 p["column"] = col_v.clone();
             }
@@ -8479,7 +9437,16 @@ fn execute_mcp_tool(
                     p[key] = val.clone();
                 }
             }
-            exec("data.filterBy", p)
+            let mut res = exec_on(eff_sheet.as_deref(), "data.filterBy", p)?;
+            if let Some(obj) = res.as_object_mut() {
+                if let Some(ref sh) = eff_sheet {
+                    obj.entry("sheet").or_insert_with(|| json!(sh));
+                }
+                if let Some(ref r_str) = resolved_range {
+                    obj.entry("range").or_insert_with(|| json!(r_str));
+                }
+            }
+            Ok(res)
         }
         "undo" => {
             let steps = a.get("steps").cloned().unwrap_or(json!(1));
@@ -8491,11 +9458,39 @@ fn execute_mcp_tool(
         }
         "create_report" => create_report_tool(control_tx, ctx, a),
         "layout_sheet" => layout_sheet_tool(control_tx, ctx, a),
+        "manage_table" => {
+            let act = a.get("action").and_then(Value::as_str).unwrap_or("");
+            if matches!(act, "style" | "format_as_table") {
+                let mut p = args.clone();
+                if let Some(obj) = p.as_object_mut() {
+                    obj.insert("restyle".into(), json!(true));
+                }
+                return call_control(control_tx, ctx, "ai.style_table", p);
+            }
+            let (cmd_id, params) = gridcraft_engine::resolve_domain_action(name, a)?;
+            let res = match exec_on(eff_sheet.as_deref(), cmd_id, params.clone()) {
+                Ok(v) => v,
+                Err(e) if act != "convert_to_range" && e.to_ascii_lowercase().contains("not in a table") => {
+                    let promote_res = call_control(
+                        control_tx,
+                        ctx,
+                        "ai.style_table",
+                        json!({"sheet": eff_sheet, "table": a.get("table"), "range": a.get("range"), "restyle": false}),
+                    );
+                    if promote_res.is_ok() {
+                        exec_on(eff_sheet.as_deref(), cmd_id, params).map_err(|e2| format!("{name} ({cmd_id}) failed: {e2}"))?
+                    } else {
+                        return Err(format!("{name} ({cmd_id}) failed: {e}"));
+                    }
+                }
+                Err(e) => return Err(format!("{name} ({cmd_id}) failed: {e}")),
+            };
+            Ok(json!({"command": cmd_id, "sheet": eff_sheet, "result": res}))
+        }
         "manage_sheets"
         | "manage_rows_columns"
         | "edit_range"
         | "find_replace"
-        | "manage_table"
         | "manage_chart"
         | "manage_pivot"
         | "manage_slicer"
@@ -8510,11 +9505,11 @@ fn execute_mcp_tool(
         | "page_layout"
         | "run_automation" => {
             let (cmd_id, params) = gridcraft_engine::resolve_domain_action(name, a)?;
-            let res = exec(cmd_id, params).map_err(|e| format!("{name} ({cmd_id}) failed: {e}"))?;
+            let res = exec_on(eff_sheet.as_deref(), cmd_id, params).map_err(|e| format!("{name} ({cmd_id}) failed: {e}"))?;
             if matches!(cmd_id, "edit.paste" | "edit.pasteSpecial" | "home.insertCopiedCells" | "range.fill") {
-                let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({}));
+                let _ = call_control(control_tx, ctx, "ai.reconcile_table_styles", json!({"sheet": eff_sheet}));
             }
-            Ok(json!({"command": cmd_id, "result": res}))
+            Ok(json!({"command": cmd_id, "sheet": eff_sheet, "result": res}))
         }
         "ui_control" => {
             if !turn_ctx.allow_ui_tools {
@@ -8550,14 +9545,15 @@ fn execute_mcp_tool(
 struct LayoutExec<'a> {
     control_tx: &'a Option<Sender<ControlRequest>>,
     ctx: &'a egui::Context,
+    target_sheet: Option<String>,
     pending: Vec<Value>,
     errors: Vec<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<'a> LayoutExec<'a> {
-    fn new(control_tx: &'a Option<Sender<ControlRequest>>, ctx: &'a egui::Context) -> Self {
-        Self { control_tx, ctx, pending: Vec::new(), errors: Vec::new() }
+    fn new(control_tx: &'a Option<Sender<ControlRequest>>, ctx: &'a egui::Context, target_sheet: Option<String>) -> Self {
+        Self { control_tx, ctx, target_sheet, pending: Vec::new(), errors: Vec::new() }
     }
 
     fn run(&mut self, command: &str, params: Value) {
@@ -8569,7 +9565,12 @@ impl<'a> LayoutExec<'a> {
             return;
         }
         let batch = std::mem::take(&mut self.pending);
-        match call_control(self.control_tx, self.ctx, "ai.batch_execute", json!({"commands": batch, "label": label})) {
+        match call_control(
+            self.control_tx,
+            self.ctx,
+            "ai.batch_execute",
+            json!({"commands": batch, "sheet": self.target_sheet, "label": label}),
+        ) {
             Ok(reply) => {
                 if let Some(arr) = reply.get("results").and_then(Value::as_array) {
                     for r in arr {
@@ -8587,7 +9588,7 @@ impl<'a> LayoutExec<'a> {
 
     fn read(&mut self, range: &str) -> Vec<Vec<Value>> {
         self.flush("AI Layout");
-        match call_control(self.control_tx, self.ctx, "sheet.read", json!({"range": range})) {
+        match call_control(self.control_tx, self.ctx, "sheet.read", json!({"range": range, "sheet": self.target_sheet})) {
             Ok(reply) => reply
                 .get("values")
                 .and_then(Value::as_array)
@@ -8831,9 +9832,10 @@ fn create_report_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::C
     let subtitle = a.get("subtitle").and_then(Value::as_str).unwrap_or("");
     let freeze = a.get("freeze_header").and_then(Value::as_bool).unwrap_or(false);
     let print = a.get("print_setup").and_then(Value::as_bool).unwrap_or(true);
+    let sheet_opt = a.get("sheet").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(|s| s.trim_matches('\'').to_string());
     let last_col = crate::ai_tools::column_letters(ncols as u32 - 1);
 
-    let mut exec = LayoutExec::new(control_tx, ctx);
+    let mut exec = LayoutExec::new(control_tx, ctx, sheet_opt.clone());
     let has_title = !title.is_empty();
     let has_subtitle = !subtitle.is_empty();
     let top_rows = if has_title || has_subtitle { 1 + has_title as u32 + has_subtitle as u32 } else { 0 };
@@ -8930,11 +9932,14 @@ fn create_report_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::C
             json!({"range": ranges.join(","), "type": chart_type, "title": chart_title, "at": anchor, "width": 520, "height": 320}),
         );
     }
-    exec.run("selection.set", json!({"cell": format!("A{header_row}")}));
+    if sheet_opt.is_none() {
+        exec.run("selection.set", json!({"cell": format!("A{header_row}")}));
+    }
     exec.flush("Create Report");
 
     Ok(json!({
         "ok": exec.errors.is_empty(),
+        "sheet": sheet_opt,
         "headerRow": header_row,
         "dataStartRow": data_start,
         "lastRow": last_row,
@@ -8954,33 +9959,59 @@ fn create_report_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::C
 #[cfg(not(target_arch = "wasm32"))]
 fn layout_sheet_tool(control_tx: &Option<Sender<ControlRequest>>, ctx: &egui::Context, a: &Map<String, Value>) -> Result<Value, String> {
     let freeze = a.get("freeze_header").and_then(Value::as_bool).unwrap_or(false);
-
-    // When `range` is omitted and the active sheet has multiple side-by-side / separate tables,
-    // format each detected table in its own exact column range so blank separator columns stay spotless.
     let explicit_range = a.get("range").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let range_sheet_prefix = explicit_range.and_then(|r| split_sheet(r).0);
+    let sheet_opt = a
+        .get("sheet")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_matches('\'').to_string())
+        .or(range_sheet_prefix);
+
+    // If `range` is omitted and `table` is specified, resolve only that table's range on `sheet_opt`.
+    if explicit_range.is_none()
+        && let Some(tbl_v) = a.get("table").filter(|v| !v.is_null())
+        && let Some(r_str) = resolve_semantic_range(control_tx, ctx, None, sheet_opt.as_deref(), Some(tbl_v), false)
+    {
+        let mut sub = a.clone();
+        sub.insert("range".into(), json!(r_str));
+        if let Some(ref s) = sheet_opt {
+            sub.insert("sheet".into(), json!(s));
+        }
+        return layout_single_range(control_tx, ctx, &sub, sheet_opt, freeze);
+    }
+
+    // When `range` is omitted and the target sheet has multiple side-by-side / separate tables,
+    // format each detected table in its own exact column range so blank separator columns stay spotless.
     if explicit_range.is_none()
         && let Ok(wb_tables) = call_control(control_tx, ctx, "ai.workbook_tables", json!({}))
-        && let Some(active_tbls) = wb_tables
+        && let Some(target_tbls) = wb_tables
             .get("sheets")
             .and_then(Value::as_array)
-            .and_then(|arr| arr.iter().find(|s| s.get("active").and_then(Value::as_bool) == Some(true)))
+            .and_then(|arr| {
+                arr.iter().find(|s| match sheet_opt.as_deref() {
+                    Some(req) => s.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(req)),
+                    None => s.get("active").and_then(Value::as_bool) == Some(true),
+                })
+            })
             .and_then(|s| s.get("tables"))
             .and_then(Value::as_array)
-        && active_tbls.len() >= 2
+        && target_tbls.len() >= 2
     {
         let mut results = Vec::new();
-        for t in active_tbls {
+        for t in target_tbls {
             if let Some(r_str) = t.get("range").and_then(Value::as_str) {
                 let mut sub = a.clone();
                 sub.insert("range".into(), json!(r_str));
                 sub.insert("freeze_header".into(), json!(freeze));
-                results.push(layout_single_range(control_tx, ctx, &sub, freeze)?);
+                results.push(layout_single_range(control_tx, ctx, &sub, sheet_opt.clone(), freeze)?);
             }
         }
-        return Ok(json!({"ok": true, "tablesFormatted": results.len(), "results": results}));
+        return Ok(json!({"ok": true, "sheet": sheet_opt, "tablesFormatted": results.len(), "results": results}));
     }
 
-    layout_single_range(control_tx, ctx, a, freeze)
+    layout_single_range(control_tx, ctx, a, sheet_opt, freeze)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -8988,13 +10019,19 @@ fn layout_single_range(
     control_tx: &Option<Sender<ControlRequest>>,
     ctx: &egui::Context,
     a: &Map<String, Value>,
+    target_sheet: Option<String>,
     freeze: bool,
 ) -> Result<Value, String> {
-    let mut exec = LayoutExec::new(control_tx, ctx);
-    let read_params = match a.get("range") {
-        Some(range) => json!({"range": range}),
+    let mut exec = LayoutExec::new(control_tx, ctx, target_sheet.clone());
+    let mut read_params = match a.get("range") {
+        Some(range) => json!({"range": split_sheet(range.as_str().unwrap_or("")).1}),
         None => json!({}),
     };
+    if let Some(ref s) = target_sheet
+        && let Some(obj) = read_params.as_object_mut()
+    {
+        obj.insert("sheet".into(), json!(s));
+    }
     let first = call_control(control_tx, ctx, "sheet.read", read_params)?;
     let range_text = first.get("range").and_then(Value::as_str).unwrap_or("A1").to_string();
     let parsed = RangeRef::parse(split_sheet(&range_text).1).ok_or_else(|| format!("cannot parse range `{range_text}`"))?;
@@ -9748,6 +10785,9 @@ struct AgyTurnOutcome {
     response: String,
     error: String,
     streamed_tools_run: usize,
+    streamed_results: Vec<String>,
+    streamed_needs_followup: bool,
+    streamed_has_mutating: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -9872,6 +10912,9 @@ impl AgyStreamSession {
         let mut stream_buf = String::new();
         let mut consumed = 0usize;
         let mut streamed_tools_run = 0usize;
+        let mut streamed_results = Vec::new();
+        let mut streamed_needs_followup = false;
+        let mut streamed_has_mutating = false;
 
         loop {
             if cancel.load(Ordering::SeqCst) {
@@ -9887,13 +10930,28 @@ impl AgyStreamSession {
                             let (calls, _) = crate::ai_tools::extract_tool_invocations(&block);
                             if !calls.is_empty() {
                                 streamed_tools_run += calls.len();
-                                let _ = run_extracted_tool_calls(&calls, control_tx, tx, ctx, cancel, turn_ctx, 4000);
+                                if calls.iter().any(|(n, _)| !is_read_or_discovery_tool(n)) {
+                                    streamed_has_mutating = true;
+                                }
+                                let (res_lines, needs_fup, _) = run_extracted_tool_calls(&calls, control_tx, tx, ctx, cancel, turn_ctx, 4000);
+                                streamed_results.extend(res_lines);
+                                if needs_fup {
+                                    streamed_needs_followup = true;
+                                }
                             }
                         }
                     }
                     Some(AgyStreamEvent::Result { status, response, error }) => {
                         self.turns_sent += 1;
-                        return Ok(AgyTurnOutcome { status, response, error, streamed_tools_run });
+                        return Ok(AgyTurnOutcome {
+                            status,
+                            response,
+                            error,
+                            streamed_tools_run,
+                            streamed_results,
+                            streamed_needs_followup,
+                            streamed_has_mutating,
+                        });
                     }
                     Some(AgyStreamEvent::Init) | None => {}
                 },
@@ -10043,10 +11101,11 @@ fn build_terminal_prompt(
 CRITICAL RULES:\n\
 - NEVER call any built-in, shell, bash, file, browser, or MCP tools. Output plain text and `<gridcraft_tool>` tags directly.\n\
 - Emit tool calls as: <gridcraft_tool>{\"name\":\"<tool>\",\"arguments\":{...}}</gridcraft_tool>\n\
-- When the user asks for multiple actions (e.g. create report + chart, or sort + chart), emit ALL required `<gridcraft_tool>` tags in order in this single response.\n\
-- Omit `range` when targeting the active table/selection (never guess cell bounds); use column header names for sort/filter and `=` formulas for calculations.\n\
+- When the user asks for multiple actions (e.g. add sheet + copy table, or sort + chart), emit ALL required `<gridcraft_tool>` tags in order in this single response.\n\
+- Omit `range` when targeting a table/selection (never guess cell bounds); use column header names for sort/filter and `=` formulas for calculations.\n\
+- Cross-sheet target resolution: if the user refers to an earlier/copied table on another sheet (e.g. \"yang baru disalin tadi\", \"tabel barusan\", \"sheet sebelumnya\"), pass `sheet:\"<TargetSheet>\"` from RECENT SESSION ACTION LEDGER & HIDDEN TABLE METADATA (do NOT switch sheets or touch the viewport sheet).\n\
 - Out-of-topic requests: reply ONLY \"I only work on this workbook.\" with no tools.\n\
-- Visible reply: 1-2 short plain-text English sentences after the tags (no `*` or `**` asterisks, no markdown tables).\n\n",
+- Visible reply: 1-2 short plain-text sentences after the tags (no `*` or `**` asterisks, no markdown tables).\n\n",
     );
     prompt.push_str(intent_guidance);
     prompt.push_str("\n\n");
@@ -10054,17 +11113,17 @@ CRITICAL RULES:\n\
     let tools = crate::ai_tools::tool_names(full_tool_access, allow_ui_tools);
     prompt.push_str(&format!("Tools: {}\n", tools.join(", ")));
     prompt.push_str(
-        "Core schemas (all range-optional except write_range):\n\
-- create_report: {title, subtitle?, headers:[...], rows:[[...]], chart?:{type,title}} (use \"=B{row}*C{row}\" row formulas + final TOTAL row; never set freeze_header unless asked)\n\
-- layout_sheet: {} (fixes ### widths, heights, formats, clean thin borders; never freezes header unless asked)\n\
-- sort_range: {column:\"<header or letter>\", order:\"asc\"|\"desc\"}\n\
-- filter_range: {column:\"<header or letter>\", values:[...], clear?:true}\n\
-- insert_chart: {type:\"column\"|\"bar\"|\"line\"|\"pie\"|\"doughnut\"|\"area\"|\"scatter\", title:\"...\"}\n\
-- format_range: {range?:\"<header|totals|A1:Z9>\", bold?, fillColor?, fontColor?, numberFormat?, horizontalAlign?, borders?}\n\
-- copy_table: {source_sheet, tables:[2] or table:\"<index/title/metadata>\", target_cell?:\"A1\"} (use HIDDEN TABLE METADATA to resolve references like 'tabel gabungan', 'tabel biru', 'tabel buah')\n\
+        "Core schemas (`sheet?` & `table?` supported on table/cell/chart/layout tools):\n\
+- create_report: {title, subtitle?, sheet?, headers:[...], rows:[[...]], chart?:{type,title}} (use \"=B{row}*C{row}\" row formulas + TOTAL row)\n\
+- layout_sheet: {sheet?, table?, range?} (fixes widths, heights, formats, thin borders; never freezes header unless asked)\n\
+- manage_table: {action:\"style\"|\"rename\"|\"total_row\"|\"banded_rows\"|\"resize\"|..., sheet?, table?, style?:\"<TableStyleMedium4|green|blue|...>\"} | create_table: {sheet?, range?, style?, name?}\n\
+- sort_range: {column:\"<header or letter>\", order:\"asc\"|\"desc\", sheet?, table?} | filter_range: {column, values:[...], clear?, sheet?, table?}\n\
+- insert_chart: {type:\"column\"|\"bar\"|\"line\"|\"pie\"|\"doughnut\"|\"area\"|\"scatter\", title?:\"...\", sheet?, table?}\n\
+- format_range: {range?:\"<header|totals|A1:Z9>\", sheet?, bold?, fillColor?, fontColor?, numberFormat?, horizontalAlign?, borders?}\n\
+- copy_table: {source_sheet?, target_sheet?, tables:[2] or table:\"<index/title/metadata>\", target_cell?:\"...\"}\n\
 - manage_sheets: {action:\"add\"|\"delete\"|\"rename\"|\"activate\"|\"move\"|\"copy\"|\"hide\"|\"unhide\"|\"tab_color\", name?, sheet?, to?, color?}\n\
-- Domain tools (manage_rows_columns, edit_range, find_replace, manage_table/chart/pivot/slicer/formulas/review, conditional_format, data_tools, analyze_data, insert_object, configure_view, page_layout, run_automation): pass {action:\"...\", ...}\n\
-- clear_range: {table?:2, range?, all?:true} | execute_command: {command:\"<id or alias>\", params:{...}} | execute_commands: {commands:[...]}\n\n",
+- Domain tools (manage_rows_columns, edit_range, find_replace, manage_chart/pivot/slicer/formulas/review, conditional_format, data_tools, analyze_data, insert_object, configure_view, page_layout, run_automation): {action:\"...\", sheet?, ...}\n\
+- clear_range: {sheet?, table?, range?, all?:true} | execute_command: {command:\"<id or alias>\", sheet?, params:{...}} | execute_commands: {sheet?, commands:[...]}\n\n",
     );
 
     if full_tool_access && include_command_catalog && !catalog.is_empty() {
@@ -10123,6 +11182,7 @@ fn run_cli_agent_turn(
     cmd_name: &str,
     cli_model: &str,
     user_prompt: &str,
+    history: &[(String, String)],
     control_tx: Option<Sender<ControlRequest>>,
     agy_session: Arc<Mutex<Option<AgyStreamSession>>>,
     tx: &Sender<WorkerEvent>,
@@ -10152,6 +11212,18 @@ fn run_cli_agent_turn(
 
     let _ = call_control(&control_tx, ctx, "ai.capture_blueprint", json!({}));
     let (live_wb_context, sheet_is_empty, has_tables, active_sheet_name) = build_adaptive_workbook_context(&control_tx, ctx, true, sheet_events);
+    let mut cold_wb_context = live_wb_context.clone();
+    if history.len() >= 2 {
+        let prior = &history[..history.len() - 1];
+        let tail = &prior[prior.len().saturating_sub(6)..];
+        if !tail.is_empty() {
+            cold_wb_context.push_str("\n=== RECENT CONVERSATION ===\n");
+            for (role, text) in tail {
+                let tag = if role == "user" { "User" } else { "Assistant" };
+                cold_wb_context.push_str(&format!("{tag}: {}\n", elide_text(text.trim(), 220)));
+            }
+        }
+    }
     let (intent, intent_guidance) = crate::ai_tools::analyze_user_intent(user_prompt, sheet_is_empty, has_tables);
     let catalog = if full_tool_access && include_command_catalog { fetch_command_catalog(&control_tx, ctx) } else { Vec::new() };
     let work_dir = isolated_agent_workspace();
@@ -10186,7 +11258,7 @@ fn run_cli_agent_turn(
             if let Some(sess) = guard.as_mut() {
                 let mut turn_prompt = if sess.turns_sent == 0 {
                     build_terminal_prompt(
-                        &live_wb_context,
+                        &cold_wb_context,
                         intent,
                         intent_guidance,
                         user_prompt,
@@ -10208,7 +11280,8 @@ fn run_cli_agent_turn(
                 };
 
                 let mut stream_handled = false;
-                for attempt in 1..=2_u32 {
+                let mut error_retried = false;
+                for attempt in 1..=3_u32 {
                     match sess.send_turn_streaming(&turn_prompt, &control_tx, tx, ctx, cancel, &mut turn_ctx) {
                         Ok(outcome) => {
                             if cancel.load(Ordering::SeqCst) {
@@ -10221,6 +11294,17 @@ fn run_cli_agent_turn(
                                 return;
                             }
                             let clean_reply = if outcome.streamed_tools_run > 0 {
+                                if turn_ctx.tool_errors.is_empty()
+                                    && outcome.streamed_needs_followup
+                                    && !outcome.streamed_has_mutating
+                                    && attempt < 3
+                                {
+                                    turn_prompt = format!(
+                                        "Tool results:\n{}\nNow complete the user's request. Emit `<gridcraft_tool>` tags if edits are needed, followed by 1-2 short plain-text sentences.",
+                                        outcome.streamed_results.join("\n")
+                                    );
+                                    continue;
+                                }
                                 // Tool blocks already executed live during streaming: strip them from final reply.
                                 crate::ai_tools::extract_tool_invocations(&outcome.response).1
                             } else {
@@ -10231,14 +11315,26 @@ fn run_cli_agent_turn(
                                     let _ = tx.send(WorkerEvent::Error(err_msg));
                                     return;
                                 }
-                                extract_and_run_gridcraft_tools(&outcome.response, &control_tx, tx, ctx, cancel, &mut turn_ctx)
+                                let (calls, clean) = crate::ai_tools::extract_tool_invocations(&outcome.response);
+                                let has_mutating = calls.iter().any(|(n, _)| !is_read_or_discovery_tool(n));
+                                let (res_lines, needs_followup, _summaries) =
+                                    run_extracted_tool_calls(&calls, &control_tx, tx, ctx, cancel, &mut turn_ctx, 4000);
+                                if turn_ctx.tool_errors.is_empty() && needs_followup && !has_mutating && attempt < 3 {
+                                    turn_prompt = format!(
+                                        "Tool results:\n{}\nNow complete the user's request. Emit `<gridcraft_tool>` tags if edits are needed, followed by 1-2 short plain-text sentences.",
+                                        res_lines.join("\n")
+                                    );
+                                    continue;
+                                }
+                                clean
                             };
                             if !turn_ctx.full_tool_access {
                                 ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
                             }
                             finalize_turn_table_metadata(&control_tx, ctx, &turn_ctx);
                             if !turn_ctx.tool_errors.is_empty() {
-                                if turn_ctx.tool_success_count == 0 && attempt == 1 {
+                                if turn_ctx.tool_success_count == 0 && !error_retried && attempt < 3 {
+                                    error_retried = true;
                                     let errors = turn_ctx.tool_errors.join("\n");
                                     turn_ctx.tool_errors.clear();
                                     turn_ctx.tool_success_count = 0;
@@ -10285,7 +11381,7 @@ fn run_cli_agent_turn(
 
     // Standard single-shot path (`claude`, `codex`, `custom`, or fallback if `agy` stream-json failed).
     let base_prompt = build_terminal_prompt(
-        &live_wb_context,
+        &cold_wb_context,
         intent,
         intent_guidance,
         user_prompt,
@@ -10295,7 +11391,8 @@ fn run_cli_agent_turn(
         &catalog,
     );
     let mut prompt_for_attempt = base_prompt;
-    for attempt in 1..=2_u32 {
+    let mut single_error_retried = false;
+    for attempt in 1..=3_u32 {
         let (args, use_stdin) = cli_agent_args(cli_agent, cli_model, &prompt_for_attempt);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let stdin_bytes = if use_stdin { Some(prompt_for_attempt.as_bytes()) } else { None };
@@ -10311,13 +11408,25 @@ fn run_cli_agent_turn(
                     let _ = tx.send(WorkerEvent::Error(err_msg));
                     return;
                 }
-                let clean_reply = extract_and_run_gridcraft_tools(&output, &control_tx, tx, ctx, cancel, &mut turn_ctx);
+                let (calls, clean_reply) = crate::ai_tools::extract_tool_invocations(&output);
+                let has_mutating = calls.iter().any(|(n, _)| !is_read_or_discovery_tool(n));
+                let (res_lines, needs_followup, _summaries) =
+                    run_extracted_tool_calls(&calls, &control_tx, tx, ctx, cancel, &mut turn_ctx, 4000);
+                if turn_ctx.tool_errors.is_empty() && needs_followup && !has_mutating && attempt < 3 {
+                    prompt_for_attempt.push_str("\n\n=== TOOL RESULTS ===\n");
+                    prompt_for_attempt.push_str(&res_lines.join("\n"));
+                    prompt_for_attempt.push_str(
+                        "\nNow complete the user's request. Emit `<gridcraft_tool>` tags if edits are needed, followed by 1-2 short plain-text sentences.\n",
+                    );
+                    continue;
+                }
                 if !turn_ctx.full_tool_access {
                     ensure_post_turn_consistency(&control_tx, tx, ctx, cancel, &mut turn_ctx);
                 }
                 finalize_turn_table_metadata(&control_tx, ctx, &turn_ctx);
                 if !turn_ctx.tool_errors.is_empty() {
-                    if turn_ctx.tool_success_count == 0 && attempt == 1 {
+                    if turn_ctx.tool_success_count == 0 && !single_error_retried && attempt < 3 {
+                        single_error_retried = true;
                         let errors = turn_ctx.tool_errors.join("\n");
                         turn_ctx.tool_errors.clear();
                         turn_ctx.tool_success_count = 0;
@@ -12162,5 +13271,371 @@ mod tests {
 
         assert!(res.is_ok(), "Built-in AI tool QA failed: {res:?}");
         assert_eq!(res.unwrap()["testedCount"], json!(43));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cross_sheet_copied_table_restyle_and_operations_keep_sheet1_untouched() {
+        use gridcraft_engine::model::{Color, Fill, Style};
+
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+
+        // Populate Sheet1 with a styled sales report table (blue #4A4AE8 header + TOTAL formula).
+        assert!(
+            app.run(
+                "range.setValues",
+                json!({
+                    "range": "A1:D5",
+                    "values": [
+                        ["Region", "Item", "Qty", "Total"],
+                        ["North", "Laptop", 2, 2000],
+                        ["South", "Mouse", 5, 250],
+                        ["North", "Monitor", 4, 1200],
+                        ["TOTAL", "", "=SUM(C2:C4)", "=SUM(D2:D4)"]
+                    ]
+                })
+            )
+            .is_ok()
+        );
+        {
+            let doc = app.session.doc_mut().unwrap();
+            let wb = Arc::make_mut(&mut doc.wb);
+            let mut blue_hdr = Style::default();
+            blue_hdr.font.bold = true;
+            blue_hdr.fill = Fill::solid(Color::from_hex("#4A4AE8").unwrap());
+            let blue_id = wb.styles.intern(blue_hdr);
+            let sh1 = wb.sheet_mut(0).unwrap();
+            for c in 0..4 {
+                let mut cell = sh1.cell(CellRef::new(0, c)).cloned().unwrap_or_default();
+                cell.style = blue_id;
+                sh1.set_cell(CellRef::new(0, c), cell);
+            }
+        }
+        {
+            let wb = app.session.active().unwrap().wb.clone();
+            app.ai_agent.sync_sheet_state(&wb);
+        }
+
+        // Turn 1: Add Sheet2 and copy Table from previous sheet (`copy_table {}` without source_sheet).
+        let t1_res = run_tool_against_app(&mut app, move |tx, ctx| {
+            let _ = call_control(&tx, &ctx, "ai.capture_blueprint", json!({}));
+            let mut turn_ctx = TurnContext::new("Buatkan Sheet2 lalu salin tabel dari sheet sebelumnya", true, false);
+            execute_mcp_tool(&tx, &ctx, "manage_sheets", &json!({"action": "add", "name": "Sheet2"}), &mut turn_ctx)?;
+            execute_mcp_tool(&tx, &ctx, "copy_table", &json!({}), &mut turn_ctx)?;
+            turn_ctx.tool_success_count += 2;
+            finalize_turn_table_metadata(&tx, &ctx, &turn_ctx);
+            Ok(json!({"ok": true}))
+        });
+        assert!(t1_res.is_ok(), "Turn 1 failed: {t1_res:?}");
+
+        // Sync sheet state after Sheet2 creation, then user switches back to Sheet1.
+        {
+            let wb = app.session.active().unwrap().wb.clone();
+            app.ai_agent.sync_sheet_state(&wb);
+            assert!(app.run("sheet.activate", json!({"sheet": "Sheet1"})).is_ok());
+            let wb2 = app.session.active().unwrap().wb.clone();
+            app.ai_agent.sync_sheet_state(&wb2);
+        }
+        let sheet_events = std::mem::take(&mut app.ai_agent.pending_sheet_events);
+        let banner = format_sheet_events_banner(&sheet_events, "Sheet1");
+        assert!(banner.contains("switched active sheet"), "banner should report switch back to Sheet1: {banner}");
+        assert!(!banner.contains("Always act on"), "banner must not forbid non-active follow-ups: {banner}");
+
+        let (context_txt, is_empty, has_tbls, active_name) = run_tool_against_app(&mut app, move |tx, ctx| {
+            let (txt, empty, has_t, act) = build_adaptive_workbook_context(&tx, &ctx, true, &sheet_events);
+            Ok(json!({"text": txt, "is_empty": empty, "has_tables": has_t, "active": act}))
+        })
+        .map(|v| {
+            (
+                v["text"].as_str().unwrap_or("").to_string(),
+                v["is_empty"].as_bool().unwrap_or(true),
+                v["has_tables"].as_bool().unwrap_or(false),
+                v["active"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .unwrap();
+        assert!(!is_empty && has_tbls && active_name == "Sheet1");
+        assert!(context_txt.contains("RECENT SESSION ACTION LEDGER"), "context must include action ledger: {context_txt}");
+        assert!(context_txt.contains("copy_table on sheet=\"Sheet2\" from \"Sheet1\""), "ledger must record copy destination & source: {context_txt}");
+        assert!(context_txt.contains("copied from Sheet1"), "Sheet2 table must carry copy provenance: {context_txt}");
+
+        // Turn 2 & 3 (while active viewport stays on Sheet1): restyle, sort, filter, chart, and layout Sheet2!
+        let t2_res = run_tool_against_app(&mut app, move |tx, ctx| {
+            let _ = call_control(&tx, &ctx, "ai.capture_blueprint", json!({}));
+            let mut turn_ctx = TurnContext::new("oke ganti style table yang baru disalin tadi", true, false);
+            execute_mcp_tool(&tx, &ctx, "manage_table", &json!({"action": "style", "sheet": "Sheet2"}), &mut turn_ctx)?;
+            execute_mcp_tool(&tx, &ctx, "sort_range", &json!({"sheet": "Sheet2", "column": "Total", "order": "desc"}), &mut turn_ctx)?;
+            execute_mcp_tool(
+                &tx,
+                &ctx,
+                "filter_range",
+                &json!({"sheet": "Sheet2", "column": "Region", "values": ["North"]}),
+                &mut turn_ctx,
+            )?;
+            execute_mcp_tool(&tx, &ctx, "filter_range", &json!({"sheet": "Sheet2", "clear": true}), &mut turn_ctx)?;
+            execute_mcp_tool(&tx, &ctx, "insert_chart", &json!({"sheet": "Sheet2", "type": "bar"}), &mut turn_ctx)?;
+            execute_mcp_tool(&tx, &ctx, "layout_sheet", &json!({"sheet": "Sheet2"}), &mut turn_ctx)?;
+            turn_ctx.tool_success_count += 6;
+            finalize_turn_table_metadata(&tx, &ctx, &turn_ctx);
+            Ok(json!({"ok": true}))
+        });
+        assert!(t2_res.is_ok(), "Cross-sheet operations failed: {t2_res:?}");
+
+        {
+            let doc = app.session.doc().unwrap();
+            assert_eq!(doc.wb.active_sheet(), 0, "user viewport must stay on Sheet1");
+            let sh1 = doc.wb.sheet(0).unwrap();
+            let sh2 = doc.wb.sheet(1).unwrap();
+
+            // Sheet1 must remain 100% untouched!
+            assert!(sh1.tables.is_empty(), "Sheet1 must NOT be promoted/restyled when targeting Sheet2");
+            assert!(sh1.charts.is_empty(), "Sheet1 must NOT receive charts meant for Sheet2");
+            assert_eq!(sh1.cell(CellRef::new(1, 1)).unwrap().value.display(), "Laptop");
+            assert_eq!(sh1.cell(CellRef::new(2, 1)).unwrap().value.display(), "Mouse");
+            let sh1_hdr_rgb = doc.wb.styles.get(sh1.style_id(CellRef::new(0, 0))).fill.fg.resolve(&doc.wb.theme);
+            assert_eq!(sh1_hdr_rgb, Some([0x4A, 0x4A, 0xE8]), "Sheet1 blue header must remain intact");
+
+            // Sheet2 must be promoted + restyled cleanly, sorted descending by Total (2000, 1200, 250), and have 1 chart!
+            assert_eq!(sh2.tables.len(), 1, "Sheet2 should hold the formally styled copied table");
+            let sh2_inds = detect_sheet_table_indicators(sh2);
+            let sh2_color = table_header_color_label(&doc.wb, 1, sh2, &sh2_inds[0]).unwrap_or_default();
+            assert!(!sh2_color.is_empty() && !sh2_color.contains("#4A4AE8"), "Sheet2 header style must visibly change from #4A4AE8: {sh2_color}");
+            assert_eq!(sh2.cell(CellRef::new(1, 1)).unwrap().value.display(), "Laptop");
+            assert_eq!(sh2.cell(CellRef::new(2, 1)).unwrap().value.display(), "Monitor", "Sheet2 must be sorted descending (1200 before 250)");
+            assert_eq!(sh2.cell(CellRef::new(3, 1)).unwrap().value.display(), "Mouse");
+            assert_eq!(sh2.charts.len(), 1, "Sheet2 must receive the cross-sheet bar chart");
+        }
+
+        // Verify cross-sheet purple restyle + single Undo reverts ONLY Sheet2 while keeping Sheet1 active!
+        let restyle_and_undo = run_tool_against_app(&mut app, move |tx, ctx| {
+            let mut turn_ctx = TurnContext::new("ganti warna ungu lalu undo", true, false);
+            execute_mcp_tool(&tx, &ctx, "manage_table", &json!({"action": "style", "sheet": "Sheet2", "style": "purple"}), &mut turn_ctx)?;
+            Ok(json!({"ok": true}))
+        });
+        assert!(restyle_and_undo.is_ok());
+        {
+            let doc = app.session.doc().unwrap();
+            let sh2 = doc.wb.sheet(1).unwrap();
+            assert_eq!(sh2.tables[0].style, "TableStyleMedium6");
+        }
+        let undo_res = run_tool_against_app(&mut app, move |tx, ctx| {
+            let mut turn_ctx = TurnContext::new("undo", true, false);
+            execute_mcp_tool(&tx, &ctx, "undo", &json!({"steps": 1}), &mut turn_ctx)
+        });
+        assert!(undo_res.is_ok());
+        {
+            let doc = app.session.doc().unwrap();
+            assert_eq!(doc.wb.active_sheet(), 0, "Edit Undo after cross-sheet command must keep user on Sheet1");
+            assert_eq!(doc.wb.sheet(1).unwrap().tables[0].style, "TableStyleMedium4", "Undo must revert Sheet2's table style");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn action_ledger_and_previous_sheet_survive_sheet_renames() {
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+
+        assert!(app.run("sheet.rename", json!({"sheet": "Sheet1", "name": "Alpha"})).is_ok());
+        assert!(
+            app.run(
+                "range.setValues",
+                json!({"range": "A1:B2", "values": [["ColA", "ValA"], ["RowAlpha", 10]]})
+            )
+            .is_ok()
+        );
+        assert!(app.run("home.insertSheet", json!({"name": "Beta"})).is_ok());
+        assert!(
+            app.run(
+                "range.setValues",
+                json!({"range": "A1:B2", "values": [["ColB", "ValB"], ["RowBeta", 20]]})
+            )
+            .is_ok()
+        );
+        // Track active sheet = Beta, then add empty Sheet3 -> `previous_active_sheet` must be Beta (NOT Alpha!).
+        {
+            let wb = app.session.active().unwrap().wb.clone();
+            app.ai_agent.sync_sheet_state(&wb);
+        }
+        assert!(app.run("home.insertSheet", json!({"name": "Sheet3"})).is_ok());
+        {
+            let wb = app.session.active().unwrap().wb.clone();
+            app.ai_agent.sync_sheet_state(&wb);
+        }
+
+        let copy_res = run_tool_against_app(&mut app, move |tx, ctx| {
+            let _ = call_control(&tx, &ctx, "ai.capture_blueprint", json!({}));
+            let mut turn_ctx = TurnContext::new("salin table dari sheet sebelumnya", true, false);
+            let v = execute_mcp_tool(&tx, &ctx, "copy_table", &json!({}), &mut turn_ctx)?;
+            turn_ctx.tool_success_count += 1;
+            finalize_turn_table_metadata(&tx, &ctx, &turn_ctx);
+            Ok(v)
+        })
+        .unwrap();
+        assert_eq!(copy_res["sourceSheet"], json!("Beta"), "omitted source_sheet must prefer previous_active_sheet (`Beta`)");
+        assert_eq!(app.session.doc().unwrap().wb.sheet(2).unwrap().cell(CellRef::new(1, 0)).unwrap().value.display(), "RowBeta");
+
+        // Rename `Sheet3` -> `Rekapitulasi` and verify the Action Ledger resolves the live new name via SheetUid!
+        assert!(app.run("sheet.rename", json!({"sheet": "Sheet3", "name": "Rekapitulasi"})).is_ok());
+        {
+            let wb = app.session.active().unwrap().wb.clone();
+            app.ai_agent.sync_sheet_state(&wb);
+        }
+        let inv = handle_ai_custom_control(&mut app, "ai.workbook_tables", &json!({})).unwrap();
+        let digest = format_workbook_tables_digest(inv.get("result").unwrap());
+        assert!(digest.contains("copy_table on sheet=\"Rekapitulasi\" from \"Beta\""), "Action Ledger must reflect renamed sheet: {digest}");
+    }
+
+    /// Live end-to-end QA driving real `agy` Gemini across the exact multi-turn cross-sheet scenario
+    /// reported by the user:
+    /// 1) Create a new sheet and copy a table from `Sheet1` (`Sheet2` gets the copy)
+    /// 2) User switches back to `Sheet1` and prompts: "oke ganti style table yang baru disalin tadi"
+    /// 3) Follow up from `Sheet1` to sort and chart that copied table on `Sheet2`
+    #[cfg(not(target_arch = "wasm32"))]
+    #[ignore]
+    #[test]
+    fn live_agy_gemini_cross_sheet_anaphoric_qa() {
+        use gridcraft_engine::model::{Color, Fill, Style};
+
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+
+        assert!(
+            app.run(
+                "range.setValues",
+                json!({
+                    "range": "A1:E5",
+                    "values": [
+                        ["Produk", "Kategori", "Qty", "Harga", "Total"],
+                        ["Laptop Pro", "Elektronik", 2, 15000000, "=C2*D2"],
+                        ["Mouse Pro", "Aksesoris", 10, 450000, "=C3*D3"],
+                        ["Monitor 27", "Elektronik", 3, 3500000, "=C4*D4"],
+                        ["TOTAL", "", "=SUM(C2:C4)", "", "=SUM(E2:E4)"]
+                    ]
+                })
+            )
+            .is_ok()
+        );
+        {
+            let doc = app.session.doc_mut().unwrap();
+            let wb = Arc::make_mut(&mut doc.wb);
+            let mut blue_hdr = Style::default();
+            blue_hdr.font.bold = true;
+            blue_hdr.fill = Fill::solid(Color::from_hex("#4A4AE8").unwrap());
+            let blue_id = wb.styles.intern(blue_hdr);
+            let sh1 = wb.sheet_mut(0).unwrap();
+            for c in 0..5 {
+                let mut cell = sh1.cell(CellRef::new(0, c)).cloned().unwrap_or_default();
+                cell.style = blue_id;
+                sh1.set_cell(CellRef::new(0, c), cell);
+            }
+        }
+        {
+            let wb = app.session.active().unwrap().wb.clone();
+            app.ai_agent.sync_sheet_state(&wb);
+        }
+
+        let ctx = egui::Context::default();
+        app.ai_agent.mode = AgentMode::Terminal;
+        app.ai_agent.active_chat_backend = AgentMode::Terminal;
+        app.ai_agent.cli_agent = CliAgent::Agy;
+        app.ai_agent.cli_model = "gemini-4-hydrogen-low".into();
+        app.ai_agent.cli_status = ConnStatus::Connected("agy (gemini-4-hydrogen-low)".into());
+        app.ai_agent.full_tool_access = true;
+        app.ai_agent.include_command_catalog = false;
+
+        let pump = |app: &mut SheetApp, ctx: &egui::Context| {
+            for _ in 0..8000 {
+                if !app.ai_agent.running {
+                    break;
+                }
+                poll_app(app, ctx);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            poll_app(app, ctx);
+            assert!(!app.ai_agent.running, "live agy turn timed out");
+            assert!(app.ai_agent.error_notification.is_none(), "live agy turn errored: {:?}", app.ai_agent.error_notification);
+        };
+
+        // Turn 1: Create new sheet and copy Sheet1's table onto it.
+        {
+            let wb = app.session.active().unwrap().wb.clone();
+            app.ai_agent.sync_sheet_state(&wb);
+        }
+        send_chat_prompt(
+            &mut app.ai_agent,
+            "buatkan sheet baru setelah itu salin table yang ada di sheet sebelumnya".into(),
+            ctx.clone(),
+        );
+        pump(&mut app, &ctx);
+        {
+            let doc = app.session.doc().unwrap();
+            assert_eq!(doc.wb.sheets.len(), 2, "Turn 1 must create a second sheet");
+            assert!(!detect_sheet_table_indicators(doc.wb.sheet(1).unwrap()).is_empty(), "Turn 1 must copy the table onto sheet 2");
+        }
+        eprintln!("[LIVE QA Turn 1] messages={:?}", app.ai_agent.messages.last());
+
+        // User switches viewport back to Sheet1!
+        {
+            let wb = app.session.active().unwrap().wb.clone();
+            app.ai_agent.sync_sheet_state(&wb);
+            assert!(app.run("sheet.activate", json!({"sheet": "Sheet1"})).is_ok());
+            let wb2 = app.session.active().unwrap().wb.clone();
+            app.ai_agent.sync_sheet_state(&wb2);
+        }
+
+        // Turn 2: From Sheet1, ask Gemini to restyle the recently copied table on the other sheet!
+        send_chat_prompt(&mut app.ai_agent, "oke ganti style table yang baru disalin tadi".into(), ctx.clone());
+        pump(&mut app, &ctx);
+        eprintln!("[LIVE QA Turn 2] messages={:?}", app.ai_agent.messages.last());
+        {
+            let doc = app.session.doc().unwrap();
+            assert_eq!(doc.wb.active_sheet(), 0, "Turn 2 must keep user's viewport on Sheet1");
+            let sh1 = doc.wb.sheet(0).unwrap();
+            let sh2 = doc.wb.sheet(1).unwrap();
+            assert!(sh1.tables.is_empty(), "Turn 2 must NOT restyle/promote Sheet1's table");
+            assert_eq!(
+                doc.wb.styles.get(sh1.style_id(CellRef::new(0, 0))).fill.fg.resolve(&doc.wb.theme),
+                Some([0x4A, 0x4A, 0xE8]),
+                "Turn 2 must NOT alter Sheet1's blue header fill"
+            );
+            let sh2_inds = detect_sheet_table_indicators(sh2);
+            let sh2_color = sh2_inds.first().and_then(|ind| table_header_color_label(&doc.wb, 1, sh2, ind)).unwrap_or_default();
+            assert!(
+                !sh2.tables.is_empty() && !sh2_color.contains("#4A4AE8"),
+                "Turn 2 must restyle Sheet2's copied table away from #4A4AE8 (style={:?}, color={sh2_color})",
+                sh2.tables.first().map(|t| &t.style)
+            );
+        }
+
+        // Turn 3: Still from Sheet1, sort that copied table descending by Total and add a bar/column chart there!
+        {
+            let wb = app.session.active().unwrap().wb.clone();
+            app.ai_agent.sync_sheet_state(&wb);
+        }
+        send_chat_prompt(
+            &mut app.ai_agent,
+            "urutkan table yang baru disalin tadi dari Total terbesar dan buatkan grafik kolom di sheet itu".into(),
+            ctx.clone(),
+        );
+        pump(&mut app, &ctx);
+        eprintln!("[LIVE QA Turn 3] messages={:?}", app.ai_agent.messages.last());
+        {
+            let doc = app.session.doc().unwrap();
+            assert_eq!(doc.wb.active_sheet(), 0, "Turn 3 must keep user's viewport on Sheet1");
+            let sh1 = doc.wb.sheet(0).unwrap();
+            let sh2 = doc.wb.sheet(1).unwrap();
+            assert!(sh1.charts.is_empty(), "Turn 3 must NOT insert chart onto Sheet1");
+            assert_eq!(sh1.cell(CellRef::new(1, 0)).unwrap().value.display(), "Laptop Pro");
+            assert_eq!(sh1.cell(CellRef::new(2, 0)).unwrap().value.display(), "Mouse Pro", "Turn 3 must NOT sort Sheet1");
+            assert!(!sh2.charts.is_empty(), "Turn 3 must insert chart on Sheet2");
+            assert_eq!(sh2.cell(CellRef::new(1, 0)).unwrap().value.display(), "Laptop Pro");
+            assert_eq!(sh2.cell(CellRef::new(2, 0)).unwrap().value.display(), "Monitor 27", "Turn 3 must sort Sheet2 descending by Total");
+            assert_eq!(sh2.cell(CellRef::new(3, 0)).unwrap().value.display(), "Mouse Pro");
+        }
     }
 }

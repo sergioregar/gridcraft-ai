@@ -49,7 +49,7 @@ fn install_filter(s: &mut Session, p: &Json) -> Result<Json> {
     // A selected header row filters the data below it (#201).
     if p.get("range").is_none() && r.height() == 1 {
         let d = s.doc()?;
-        let sh = d.wb.active().ok_or(EngineError::NoDocument)?;
+        let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
         let below = current_region(sh, r.start).end.row;
         if below > r.end.row {
             r = RangeRef::new(r.start, CellRef::new(below, r.end.col));
@@ -62,13 +62,21 @@ fn install_filter(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 pub(super) fn filter_by(s: &mut Session, p: &Json) -> Result<Json> {
-    let sheet = s.doc()?.wb.active_sheet();
+    let sheet = super::target_sheet(s, p)?;
     crate::cmd::refuse_unless_allowed(s, sheet, "Filtering", |p| p.autofilter)?;
     let Some(sh) = s.doc()?.wb.sheet(sheet) else { return Err(EngineError::NoDocument) };
     let af = match &sh.autofilter {
         Some(a) => a.clone(),
         None => {
-            install_filter(s, &json!({}))?;
+            let mut install_p = json!({"sheet": sheet as u64});
+            if let Some(r) = p.get("range") {
+                install_p["range"] = r.clone();
+            } else if sheet != s.doc()?.wb.active_sheet()
+                && let Some(r) = sh.tables.first().map(|t| t.range).or_else(|| sh.used_range())
+            {
+                install_p["range"] = json!(r.a1());
+            }
+            install_filter(s, &install_p)?;
             s.doc()?.wb.sheet(sheet).and_then(|sh| sh.autofilter.clone()).ok_or_else(|| EngineError::Other("no filter".into()))?
         }
     };
@@ -270,8 +278,8 @@ pub(crate) fn apply_filter(wb: &mut Workbook, sheet: usize) {
     }
 }
 
-pub(super) fn clear_filter(s: &mut Session, _: &Json) -> Result<Json> {
-    let sheet = s.doc()?.wb.active_sheet();
+pub(super) fn clear_filter(s: &mut Session, p: &Json) -> Result<Json> {
+    let sheet = super::target_sheet(s, p)?;
     crate::cmd::refuse_unless_allowed(s, sheet, "Filtering", |p| p.autofilter)?;
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
@@ -284,8 +292,8 @@ pub(super) fn clear_filter(s: &mut Session, _: &Json) -> Result<Json> {
     })
 }
 
-pub(super) fn reapply(s: &mut Session, _: &Json) -> Result<Json> {
-    let sheet = s.doc()?.wb.active_sheet();
+pub(super) fn reapply(s: &mut Session, p: &Json) -> Result<Json> {
+    let sheet = super::target_sheet(s, p)?;
     crate::cmd::refuse_unless_allowed(s, sheet, "Filtering", |p| p.autofilter)?;
     edit(s, |cx| {
         apply_filter(&mut cx.wb, sheet);

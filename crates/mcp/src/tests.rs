@@ -1083,3 +1083,38 @@ fn qa_every_mcp_tool_and_feature_domain_works_end_to_end() {
     let untested: Vec<&String> = all_tools.difference(&tested).collect();
     assert!(untested.is_empty(), "untested MCP tools remaining: {untested:?}");
 }
+
+#[test]
+fn cross_sheet_tools_target_non_active_sheet_without_mutating_sheet1() {
+    let mut s = server();
+    ok(&mut s, "write_range", json!({"range": "A1", "values": [["Item", "Qty"], ["Pen", 5], ["Book", 12]]}));
+    ok(&mut s, "create_table", json!({"range": "A1:B3", "name": "Sheet1Tbl", "style": "TableStyleMedium2"}));
+
+    // Add Sheet2, populate it, create a table on it, then switch back to Sheet1!
+    ok(&mut s, "manage_sheets", json!({"action": "add", "name": "Sheet2"}));
+    ok(&mut s, "write_range", json!({"sheet": "Sheet2", "range": "A1", "values": [["Fruit", "Total"], ["Apple", 30], ["Banana", 10], ["Mango", 20]]}));
+    ok(&mut s, "manage_sheets", json!({"action": "activate", "sheet": "Sheet1"}));
+
+    // Target Sheet2 while Sheet1 stays active: create_table, restyle via create_table, format_range, sort_range, filter, chart!
+    ok(&mut s, "create_table", json!({"sheet": "Sheet2", "range": "A1:B4", "name": "Sheet2Tbl", "style": "TableStyleMedium2"}));
+    ok(&mut s, "create_table", json!({"sheet": "Sheet2", "range": "A1:B4", "style": "TableStyleLight9"}));
+    ok(&mut s, "manage_table", json!({"action": "style", "sheet": "Sheet2", "table": 1, "style": "TableStyleMedium4"}));
+    ok(&mut s, "format_range", json!({"sheet": "Sheet2", "range": "A1:B1", "bold": true}));
+    ok(&mut s, "sort_range", json!({"sheet": "Sheet2", "range": "A1:B4", "keys": [{"column": "B", "order": "desc"}], "header": true}));
+    ok(&mut s, "filter", json!({"sheet": "Sheet2", "range": "A1:B4", "column": "A", "values": ["Apple", "Mango"]}));
+    let ch = ok(&mut s, "insert_chart", json!({"sheet": "Sheet2", "range": "A1:B4", "type": "column", "title": "Fruit Chart"}));
+    let ch_id = ch["chart"].as_u64().unwrap();
+    ok(&mut s, "manage_chart", json!({"action": "set", "sheet": "Sheet2", "chart": ch_id, "title": "Fruit Renamed"}));
+
+    let info = ok(&mut s, "inspect_workbook", json!({}));
+    assert_eq!(info["activeSheet"], 0, "Sheet1 must remain active");
+    assert_eq!(info["sheets"][0]["tables"][0]["style"], "TableStyleMedium2", "Sheet1 table style must be untouched");
+    assert!(info["sheets"][0]["charts"].as_array().unwrap().is_empty(), "Sheet1 must have no chart");
+    assert_eq!(info["sheets"][1]["tables"][0]["style"], "TableStyleMedium4", "Sheet2 table style must be updated");
+    assert_eq!(info["sheets"][1]["charts"][0]["title"], "Fruit Renamed");
+
+    let vals = ok(&mut s, "read_range", json!({"sheet": "Sheet2", "range": "A1:B4"}))["values"].clone();
+    assert_eq!(vals[1][0], "Apple");
+    assert_eq!(vals[1][1], 30.0);
+    assert_eq!(vals[2][0], "Mango");
+}

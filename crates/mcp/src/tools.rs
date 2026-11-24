@@ -246,6 +246,7 @@ fn base_tool_definitions() -> Vec<Value> {
             obj(
                 json!({
                     "range": string("Top-left cell or range, e.g. \"A1\" or \"Sheet2!B3\""),
+                    "sheet": string("Optional target worksheet name (default: active sheet)"),
                     "values": {"type": "array", "description": "Rows of cell values", "items": {"type": "array", "items": {"type": ["string", "number", "boolean", "null"]}}},
                     "parse": boolean("Read strings not starting with = like typed input, so \"05.04.2026\" becomes a date (default true); false stores them as the text they are, and \"\" clears the cell"),
                 }),
@@ -259,7 +260,11 @@ fn base_tool_definitions() -> Vec<Value> {
             "Enter one cell exactly as if typed: a number, text, or a formula starting with = (\"=AVERAGE(B2:B9)\"). \
              Dependent cells recalculate. Returns the command result; use get_cell to read the computed value.",
             obj(
-                json!({"cell": string("Cell, e.g. \"B7\" or \"Sheet2!C3\""), "input": {"type": ["string", "number", "boolean"], "description": "Typed input: number, text or =formula"}}),
+                json!({
+                    "cell": string("Cell, e.g. \"B7\" or \"Sheet2!C3\""),
+                    "sheet": string("Optional target worksheet name (default: active sheet)"),
+                    "input": {"type": ["string", "number", "boolean"], "description": "Typed input: number, text or =formula"},
+                }),
                 &["cell", "input"],
             ),
             false,
@@ -268,7 +273,7 @@ fn base_tool_definitions() -> Vec<Value> {
             "get_cell",
             "Get cell",
             "Details of one cell: computed value and type, formula, display text, raw input, spill range, style, merge, comment and hyperlink.",
-            obj(json!({"cell": string("Cell, e.g. \"B7\" or \"Sheet2!C3\"")}), &["cell"]),
+            obj(json!({"cell": string("Cell, e.g. \"B7\" or \"Sheet2!C3\""), "sheet": string("Optional target worksheet name (default: active sheet)")}), &["cell"]),
             true,
         ),
         tool(
@@ -278,7 +283,11 @@ fn base_tool_definitions() -> Vec<Value> {
              \"=VLOOKUP(\\\"x\\\",A:B,2,FALSE)\". `cell` sets the formula's position for relative references and ROW()/COLUMN(). \
              Use English function names and `,` between arguments; a formula that couldn't be entered in a cell is an error saying why.",
             obj(
-                json!({"formula": string("Formula text, with or without the leading ="), "cell": string("Evaluate as if in this cell (default: active cell)")}),
+                json!({
+                    "formula": string("Formula text, with or without the leading ="),
+                    "cell": string("Evaluate as if in this cell (default: active cell)"),
+                    "sheet": string("Optional worksheet context for evaluation"),
+                }),
                 &["formula"],
             ),
             true,
@@ -287,9 +296,13 @@ fn base_tool_definitions() -> Vec<Value> {
             "select",
             "Select",
             "Set the selection (what commands without a `range` param act on). Multiple areas with commas: \"A1:B2,D4\". \
-             A \"Sheet2!A1\" prefix switches sheets.",
+             A \"Sheet2!A1\" prefix or `sheet` switches sheets.",
             obj(
-                json!({"range": string(RANGE), "active": string("Active cell inside the selection (default: top-left of the last area)")}),
+                json!({
+                    "range": string(RANGE),
+                    "sheet": string("Optional worksheet name to switch to"),
+                    "active": string("Active cell inside the selection (default: top-left of the last area)"),
+                }),
                 &["range"],
             ),
             false,
@@ -305,6 +318,7 @@ fn base_tool_definitions() -> Vec<Value> {
             obj(
                 json!({
                     "range": string(RANGE),
+                    "sheet": string("Optional target worksheet name (default: active sheet)"),
                     "bold": boolean("Bold on/off"),
                     "italic": boolean("Italic on/off"),
                     "underline": boolean("Single underline on/off"),
@@ -345,6 +359,7 @@ fn base_tool_definitions() -> Vec<Value> {
             obj(
                 json!({
                     "range": string("Source data range including headers, e.g. \"A1:C6\""),
+                    "sheet": string("Optional target worksheet name (default: active sheet)"),
                     "type": enumeration("Chart type", CHART_TYPES),
                     "subtype": enumeration("Variant (optional)", &["clustered", "stacked", "stacked100", "markers"]),
                     "title": string("Chart title"),
@@ -357,10 +372,11 @@ fn base_tool_definitions() -> Vec<Value> {
         tool(
             "create_table",
             "Create table",
-            "Format a range as an Excel table (structured references, banded rows, filter buttons). The first row is the header by default.",
+            "Format a range as an Excel table (or restyle an existing table covering that range). The first row is the header by default.",
             obj(
                 json!({
                     "range": string("Range including the header row, e.g. \"A1:D20\""),
+                    "sheet": string("Optional target worksheet name (default: active sheet)"),
                     "style": string("Table style, e.g. \"TableStyleMedium2\" (default), \"TableStyleLight9\""),
                     "header": boolean("First row holds headers (default true)"),
                     "name": string("Table name (default Table1, Table2…)"),
@@ -377,6 +393,7 @@ fn base_tool_definitions() -> Vec<Value> {
             obj(
                 json!({
                     "range": string(RANGE),
+                    "sheet": string("Optional target worksheet name (default: active sheet)"),
                     "keys": {
                         "type": "array",
                         "minItems": 1,
@@ -402,6 +419,7 @@ fn base_tool_definitions() -> Vec<Value> {
                 json!({
                     "column": string("Column letter, e.g. \"C\""),
                     "range": string("Data range to filter (default: the current region of the selection)"),
+                    "sheet": string("Optional target worksheet name (default: active sheet)"),
                     "values": {"type": "array", "items": {"type": ["string", "number", "boolean"]}, "description": "Values to keep"},
                     "custom": {"type": "object", "description": "Custom criteria: {op: \"=\"|\"<>\"|\">\"|\">=\"|\"<\"|\"<=\"|\"beginsWith\"|\"contains\"…, value, op2?, value2?, and?: bool}"},
                     "top": {"type": "object", "description": "Top/bottom N: {count, bottom?: bool, percent?: bool}"},
@@ -539,7 +557,8 @@ fn base_tool_definitions() -> Vec<Value> {
             "Manage Excel tables",
             "Style, rename, resize, toggle header/total/banded/first/last columns, set totals aggregate functions, remove duplicates, insert slicers, summarize with PivotTable, or convert a table back to a range.",
             json!({
-                "table": string("Table name (default: table at selection)"),
+                "table": any_val("Table name or 1-based index (default: table at selection)"),
+                "sheet": string("Optional target worksheet name (default: active sheet)"),
                 "range": string(RANGE),
                 "name": string("New table name"),
                 "style": string("Table style id, e.g. \"TableStyleMedium2\""),
@@ -572,7 +591,7 @@ fn base_tool_definitions() -> Vec<Value> {
                 "palette": string("Color palette: colorful|monochrome|accent1..accent6"),
                 "color": color("Hex color \"#RRGGBB\""),
                 "layout": int("Quick layout preset 1..6"),
-                "sheet": string("Destination sheet name (for move)"),
+                "sheet": string("Target or destination sheet name"),
                 "at": string("Top-left anchor cell"),
                 "width": num("Chart width in points"),
                 "height": num("Chart height in points"),
@@ -1109,7 +1128,14 @@ fn format_range(b: &mut dyn Backend, a: &Args) -> Result<Value, String> {
         return Err("nothing to apply: give at least one of bold, italic, underline, strikethrough, fontName, fontSize, fontColor, fillColor, numberFormat, horizontalAlign, verticalAlign, wrapText, shrinkToFit, indent, orientation, cellStyle, lockCell, borders".into());
     }
     let mut applied = Vec::new();
-    for (id, p) in steps {
+    let sheet = a.get("sheet").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    for (id, mut p) in steps {
+        if let Some(sh) = sheet
+            && let Some(obj) = p.as_object_mut()
+            && gridcraft_engine::core::split_sheet(range).0.is_none()
+        {
+            obj.entry("sheet").or_insert_with(|| json!(sh));
+        }
         exec(b, id, p).map_err(|e| format!("{id}: {e} (applied before the failure: {applied:?})"))?;
         applied.push(id);
     }
@@ -1214,12 +1240,15 @@ fn sort_range(b: &mut dyn Backend, a: &Args) -> Result<Value, String> {
             _ => return Err("each sort key is a column letter or {column, order}".into()),
         });
     }
-    let mut p = pick(a, &["range", "header"]);
+    let mut p = pick(a, &["range", "sheet", "header"]);
     p["keys"] = Value::Array(norm);
     exec(b, "data.sort", p)
 }
 
 fn filter(b: &mut dyn Backend, a: &Args) -> Result<Value, String> {
+    if a.get("sheet").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+        return exec(b, "data.filterBy", pick(a, &["range", "sheet", "column", "values", "custom", "top", "blanks", "clear"]));
+    }
     if let Some(r) = a.get("range").and_then(Value::as_str) {
         exec(b, "selection.set", json!({"range": r}))?;
     }
@@ -1260,21 +1289,37 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<Value, String> 
         "list_windows" => exec(b, "window.list", json!({})),
         "inspect_workbook" => b.call("document.inspect", json!({})),
         "read_range" => b.call("sheet.read", pick(a, &["range", "sheet", "formulas", "formatted"])),
-        "write_range" => exec(b, "range.setValues", pick(a, &["range", "values", "parse"])),
-        "set_cell" => exec(b, "cell.set", pick(a, &["cell", "input"])),
-        "get_cell" => exec(b, "cell.get", pick(a, &["cell"])),
+        "write_range" => exec(b, "range.setValues", pick(a, &["range", "sheet", "values", "parse"])),
+        "set_cell" => exec(b, "cell.set", pick(a, &["cell", "sheet", "input"])),
+        "get_cell" => exec(b, "cell.get", pick(a, &["cell", "sheet"])),
         "evaluate_formula" => {
             let f = req_str(a, "formula")?;
             let formula = if f.starts_with('=') { f.to_string() } else { format!("={f}") };
             let mut p = pick(a, &["cell"]);
+            if let Some(sh) = a.get("sheet").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                let raw_cell = p.get("cell").and_then(Value::as_str).unwrap_or("A1");
+                if gridcraft_engine::core::split_sheet(raw_cell).0.is_none() {
+                    let qsh = gridcraft_engine::formula::quote_sheet(sh);
+                    p["cell"] = json!(format!("{qsh}!{raw_cell}"));
+                }
+            }
             p["formula"] = json!(formula);
             let v = exec(b, "formulas.evaluate", p)?;
             Ok(json!({"formula": formula, "result": v}))
         }
-        "select" => exec(b, "selection.set", pick(a, &["range", "active"])),
+        "select" => exec(b, "selection.set", pick(a, &["range", "sheet", "active"])),
         "format_range" => format_range(b, a),
-        "insert_chart" => exec(b, "insert.chart", pick(a, &["range", "type", "subtype", "title", "at"])),
-        "create_table" => exec(b, "insert.table", pick(a, &["range", "style", "header", "name"])),
+        "insert_chart" => exec(b, "insert.chart", pick(a, &["range", "sheet", "type", "subtype", "title", "at"])),
+        "create_table" => {
+            let p = pick(a, &["range", "sheet", "style", "header", "name"]);
+            match exec(b, "insert.table", p.clone()) {
+                Ok(v) => Ok(v),
+                Err(e) if e.contains("overlap") && a.get("style").is_some() && a.get("header").and_then(Value::as_bool) != Some(false) => {
+                    exec(b, "home.formatAsTable", p)
+                }
+                Err(e) => Err(e),
+            }
+        }
         "sort_range" => sort_range(b, a),
         "filter" => filter(b, a),
         "open_workbook" => exec(b, "file.open", pick(a, &["path"])),

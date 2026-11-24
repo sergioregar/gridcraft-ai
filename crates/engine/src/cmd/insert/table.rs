@@ -125,9 +125,19 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
 /// Format as Table inside a table restyles that table, as in Excel; elsewhere it makes a new one.
 pub(super) fn format_as_table(s: &mut Session, p: &Json) -> Result<Json> {
     // Without a range, the active area decides (as in insert_table), not the first one.
-    let r = if p.get("range").is_some() { target_range(s, p)? } else { s.doc()?.selection.current() };
     let sheet = target_sheet(s, p)?;
-    let inside = s.doc()?.wb.sheet(sheet).and_then(|sh| sh.tables.iter().find(|t| t.range.contains_range(&r))).map(|t| (t.name.clone(), t.range));
+    let d = s.doc()?;
+    if p.get("range").is_none()
+        && sheet != d.wb.active_sheet()
+        && let Some(sh) = d.wb.sheet(sheet)
+        && sh.tables.len() == 1
+    {
+        let (table, range) = (sh.tables[0].name.clone(), sh.tables[0].range);
+        table_style(s, &with(p, "table", json!(table)))?;
+        return Ok(json!({"table": table, "range": range.a1()}));
+    }
+    let r = if p.get("range").is_some() { target_range(s, p)? } else { d.selection.current() };
+    let inside = d.wb.sheet(sheet).and_then(|sh| sh.tables.iter().find(|t| t.range.contains_range(&r))).map(|t| (t.name.clone(), t.range));
     match inside {
         Some((table, range)) => {
             table_style(s, &with(p, "table", json!(table)))?;
@@ -142,12 +152,29 @@ fn find_table(s: &Session, p: &Json) -> Result<(usize, usize)> {
     if let Some(n) = str_param(p, "table") {
         return d.wb.table(n).ok_or_else(|| bad("table", format!("no table named `{n}`")));
     }
-    let sheet = d.wb.active_sheet();
+    let sheet = target_sheet(s, p)?;
     let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+    if let Some(num) = p.get("table").and_then(Json::as_u64) {
+        let idx = usize::try_from(num).ok().and_then(|n| n.checked_sub(1));
+        if let Some(ti) = idx.filter(|&i| i < sh.tables.len()) {
+            return Ok((sheet, ti));
+        }
+        return Err(bad("table", format!("no table #{num} on sheet `{}`", sh.name)));
+    }
+    if p.get("range").is_some() || p.get("cell").is_some() {
+        let r = target_range(s, p)?;
+        if let Some(ti) = sh.tables.iter().position(|t| t.range.intersects(&r)) {
+            return Ok((sheet, ti));
+        }
+    }
+    if sheet != d.wb.active_sheet() && sh.tables.len() == 1 {
+        return Ok((sheet, 0));
+    }
+    let at = if sheet == d.wb.active_sheet() { d.selection.active } else { sh.view_active };
     let ti = sh
         .tables
         .iter()
-        .position(|t| t.range.contains(d.selection.active))
+        .position(|t| t.range.contains(at))
         .ok_or_else(|| EngineError::Disabled("table".into(), "select a cell in a table".into()))?;
     Ok((sheet, ti))
 }

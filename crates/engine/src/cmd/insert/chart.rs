@@ -305,14 +305,23 @@ pub(super) fn insert_chart(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 fn find_chart(s: &Session, p: &Json) -> Result<(usize, usize)> {
+    let sheet = target_sheet(s, p)?;
     let d = s.doc()?;
-    let sheet = d.wb.active_sheet();
     let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
-    let idx = match u32_param(p, "chart") {
-        Some(id) => sh.charts.iter().position(|c| c.id == id),
-        None => sh.charts.len().checked_sub(1),
-    };
-    idx.map(|i| (sheet, i)).ok_or_else(|| bad("chart", "no such chart"))
+    if let Some(id) = u32_param(p, "chart") {
+        if let Some(ci) = sh.charts.iter().position(|c| c.id == id) {
+            return Ok((sheet, ci));
+        }
+        if p.get("sheet").is_none() {
+            for (si, other_sh) in d.wb.sheets.iter().enumerate() {
+                if let Some(ci) = other_sh.charts.iter().position(|c| c.id == id) {
+                    return Ok((si, ci));
+                }
+            }
+        }
+        return Err(bad("chart", "no such chart"));
+    }
+    sh.charts.len().checked_sub(1).map(|i| (sheet, i)).ok_or_else(|| bad("chart", "no such chart"))
 }
 
 pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
