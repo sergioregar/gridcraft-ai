@@ -1892,7 +1892,7 @@ fn show_api_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &Tok
         form_label(ui, label_w, "Provider", t);
         let current = app.ai_agent.provider;
         let combo_w = (ui.available_width() - 4.0).max(90.0);
-        craft_ui::ComboBox::from_id_salt("ai_provider_combo")
+        egui::ComboBox::from_id_salt("ai_provider_combo")
             .selected_text(elide_text(current.label(), 26))
             .width(combo_w)
             .show_ui(ui, |ui| {
@@ -1961,7 +1961,7 @@ fn show_api_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &Tok
                 } else {
                     let selected = if app.ai_agent.model.is_empty() { "(select)".to_string() } else { elide_text(&app.ai_agent.model, 24) };
                     let combo_w = (ui.available_width() - 4.0).max(80.0);
-                    craft_ui::ComboBox::from_id_salt("ai_api_model_combo")
+                    egui::ComboBox::from_id_salt("ai_api_model_combo")
                         .selected_text(selected)
                         .width(combo_w)
                         .show_ui(ui, |ui| {
@@ -2007,7 +2007,7 @@ fn show_terminal_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t:
         form_label(ui, label_w, "Agent", t);
         let current = app.ai_agent.cli_agent;
         let combo_w = (ui.available_width() - 4.0).max(90.0);
-        craft_ui::ComboBox::from_id_salt("ai_cli_combo")
+        egui::ComboBox::from_id_salt("ai_cli_combo")
             .selected_text(elide_text(current.label(), 26))
             .width(combo_w)
             .show_ui(ui, |ui| {
@@ -2047,7 +2047,7 @@ fn show_terminal_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t:
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let combo_w = (ui.available_width() - 4.0).max(80.0);
-                craft_ui::ComboBox::from_id_salt("ai_cli_model_combo")
+                egui::ComboBox::from_id_salt("ai_cli_model_combo")
                     .selected_text(elide_text(&selected_badge, 24))
                     .width(combo_w)
                     .show_ui(ui, |ui| {
@@ -2138,7 +2138,7 @@ fn show_ollama_config(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context, t: &
                 let combo_w = (ui.available_width() - 4.0).max(80.0);
                 let mut picked_model: Option<String> = None;
                 ui.add_enabled_ui(has_models && !app.ai_agent.ollama_scanning, |ui| {
-                    craft_ui::ComboBox::from_id_salt("ai_ollama_model_combo")
+                    egui::ComboBox::from_id_salt("ai_ollama_model_combo")
                         .selected_text(selected_text)
                         .width(combo_w)
                         .show_ui(ui, |ui| {
@@ -4336,16 +4336,33 @@ fn handle_ai_custom_control(app: &mut SheetApp, method: &str, params: &Value) ->
             };
             let sheet_opt = params.get("sheet").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or(prefix);
             let res = run_scoped_on_app(app, sheet_opt.as_deref(), Some("Filter"), true, |app, idx| {
-                let already_ok =
-                    app.session.active().and_then(|d| d.wb.sheet(idx)).and_then(|sh| sh.autofilter.as_ref()).is_some_and(|af| af.range == target);
+                // GridCraft v0.20+ enforces Excel's rule that an AutoFilter overlapping a formal
+                // table must span the table's full header + data range.
+                let effective = app
+                    .session
+                    .active()
+                    .and_then(|d| d.wb.sheet(idx))
+                    .and_then(|sh| {
+                        sh.tables
+                            .iter()
+                            .find(|t| t.header_row && t.range.intersects(&target))
+                            .map(|t| t.data_range().map(|dr| RangeRef::new(t.range.start, dr.end)).unwrap_or(t.range))
+                    })
+                    .unwrap_or(target);
+                let already_ok = app
+                    .session
+                    .active()
+                    .and_then(|d| d.wb.sheet(idx))
+                    .and_then(|sh| sh.autofilter.as_ref())
+                    .is_some_and(|af| af.range == effective);
                 if !already_ok {
                     let has_other = app.session.active().and_then(|d| d.wb.sheet(idx)).is_some_and(|sh| sh.autofilter.is_some());
                     if has_other {
                         let _ = app.run("data.filter", json!({}));
                     }
-                    app.run("data.filter", json!({"range": target.a1()}))?;
+                    app.run("data.filter", json!({"range": effective.a1()}))?;
                 }
-                Ok(json!({"range": target.a1()}))
+                Ok(json!({"range": effective.a1()}))
             });
             match res {
                 Ok(v) => Some(json!({"ok": true, "result": v})),
@@ -9540,7 +9557,7 @@ fn execute_mcp_tool_inner(
                 return Ok(res);
             }
             let mut p = json!({});
-            let resolved_range = resolve_semantic_range(
+            let mut resolved_range = resolve_semantic_range(
                 control_tx,
                 ctx,
                 a.get("range").and_then(Value::as_str),
@@ -9548,8 +9565,13 @@ fn execute_mcp_tool_inner(
                 a.get("table"),
                 true,
             );
+            if let Some(ref r_str) = resolved_range
+                && let Ok(ensured) = call_control(control_tx, ctx, "ai.ensure_filter", json!({"range": r_str, "sheet": eff_sheet}))
+                && let Some(eff_r) = ensured.get("range").and_then(Value::as_str)
+            {
+                resolved_range = Some(eff_r.to_string());
+            }
             if let Some(ref r_str) = resolved_range {
-                let _ = call_control(control_tx, ctx, "ai.ensure_filter", json!({"range": r_str, "sheet": eff_sheet}));
                 p["range"] = json!(r_str);
             }
             if let Some(col_str) = a.get("column").and_then(Value::as_str) {

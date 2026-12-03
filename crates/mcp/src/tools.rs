@@ -361,7 +361,7 @@ fn base_tool_definitions() -> Vec<Value> {
                     "range": string("Source data range including headers, e.g. \"A1:C6\""),
                     "sheet": string("Optional target worksheet name (default: active sheet)"),
                     "type": enumeration("Chart type", CHART_TYPES),
-                    "subtype": enumeration("Variant (optional)", &["clustered", "stacked", "stacked100", "markers"]),
+                    "subtype": enumeration("Variant (optional)", &["clustered", "stacked", "stacked100", "markers", "stacked100Markers"]),
                     "title": string("Chart title"),
                     "at": string("Top-left anchor cell (default: right of the data)"),
                 }),
@@ -442,7 +442,7 @@ fn base_tool_definitions() -> Vec<Value> {
             "save_workbook",
             "Save workbook",
             "Save the active workbook. The format follows the extension (.xlsx default; .csv/.tsv save the active sheet; .json; .html). \
-             Without `path` saves to the workbook's current file.",
+             Without `path` saves to the workbook's current file. Check `warnings` in the result: it lists what the format could not keep.",
             obj(json!({"path": string("Destination path")}), &[]),
             false,
         ),
@@ -681,7 +681,7 @@ fn base_tool_definitions() -> Vec<Value> {
         domain_tool(
             "data_tools",
             "Data tools, validation & outline",
-            "Remove duplicates, text to columns, flash fill, data validation (set/check/list/circle invalid), advanced filter, clear/reapply filter, row/column outline grouping, subtotals, consolidate, import CSV/JSON/table, and refresh all.",
+            "Remove duplicates, text to columns, flash fill, data validation (set/check/list/circle invalid), auto filter / filter_by / advanced filter / clear / reapply filter, row/column outline grouping, subtotals, consolidate, import CSV/JSON/table, and refresh all.",
             json!({
                 "range": string(RANGE),
                 "sheet": string("Optional sheet name"),
@@ -738,9 +738,13 @@ fn base_tool_definitions() -> Vec<Value> {
         ),
         domain_tool(
             "analyze_data",
-            "What-if, Forecast, Solver & Analysis ToolPak",
-            "Run Goal Seek, 1D/2D Data Tables, Scenario Manager (add/show/delete/list/summary), ETS Forecast Sheets, Optimization Solver (GRG/Simplex/Evolutionary + reports/save/load/reset), and all 19 Analysis ToolPak statistical tools (regression, ANOVA, descriptive stats, correlation, t-test, histogram, moving average, etc.).",
+            "Quick Analysis, What-if, Forecast, Solver & Analysis ToolPak",
+            "Run Quick Analysis totals & batch sparklines (add_total, add_sparklines), Goal Seek, 1D/2D Data Tables, Scenario Manager (add/show/delete/list/summary), ETS Forecast Sheets, Optimization Solver (GRG/Simplex/Evolutionary + reports/save/load/reset), and all 19 Analysis ToolPak statistical tools (regression, ANOVA, descriptive stats, correlation, t-test, histogram, moving average, etc.).",
             json!({
+                "function": string("Quick Analysis total function (sum|average|count|min|max|percentTotal|runningTotal)"),
+                "direction": string("Quick Analysis axis: columns|rows"),
+                "type": string("Quick Analysis sparkline type: line|column|winLoss"),
+                "markers": boolean("Show markers on Quick Analysis line sparklines"),
                 "set": string("Formula cell for goal_seek"),
                 "to": num("Target value for goal_seek"),
                 "changing": string("Changing cell(s) for goal_seek/scenario_add"),

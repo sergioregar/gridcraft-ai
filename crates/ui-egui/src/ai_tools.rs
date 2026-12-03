@@ -1228,7 +1228,7 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             ),
             (
                 "data_tools",
-                "Data tools: remove_duplicates, text_to_columns, flash_fill, validation, validate, validation_list, circle_invalid, advanced_filter, clear_filter, reapply_filter, group, ungroup, show/hide_detail, show_levels, outline_settings, subtotal, consolidate, from_table_range, from_text_csv, get_data, queries_connections, refresh_all.",
+                "Data tools: remove_duplicates, text_to_columns, flash_fill, validation, validate, validation_list, circle_invalid, auto_filter, filter, filter_by, advanced_filter, clear_filter, reapply_filter, group, ungroup, show/hide_detail, show_levels, outline_settings, subtotal, consolidate, from_table_range, from_text_csv, get_data, queries_connections, refresh_all.",
             ),
             (
                 "manage_formulas",
@@ -1236,7 +1236,7 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             ),
             (
                 "analyze_data",
-                "What-if, Forecast, Solver & Analysis ToolPak: goal_seek, data_table, scenario_add/show/delete/list/summary, forecast_sheet, solver, solver_report/save_model/load_model/reset, analysis_toolpak (descriptive/regression/anova/correlation/tTest/histogram/...).",
+                "Quick Analysis, What-if, Forecast, Solver & ToolPak: add_total, add_sparklines, goal_seek, data_table, scenario_add/show/delete/list/summary, forecast_sheet, solver, solver_report/save_model/load_model/reset, analysis_toolpak (descriptive/regression/anova/correlation/tTest/histogram/...).",
             ),
             (
                 "manage_review",
