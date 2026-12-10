@@ -6153,6 +6153,7 @@ fn apply_table_blueprint_on_sheet(app: &mut SheetApp, active_idx: usize, merge_r
                             totals_label: None,
                             formula: None,
                             unique_name: None,
+                            query_field_id: None,
                             xml: None,
                         }
                     }

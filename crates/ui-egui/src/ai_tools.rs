@@ -900,14 +900,14 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "insert_chart",
-                "description": "Insert a chart from a table or A1 range. Omit `range` to bind automatically to the target table's category and numeric columns; pass `sheet`/`table` when charting a non-active sheet. Types: column, bar, line, pie, doughnut, area, scatter, bubble, radar, combo, histogram, waterfall, funnel, treemap, sunburst, boxWhisker, stock.",
+                "description": "Insert a chart from a table or A1 range. Omit `range` to bind automatically to the target table's category and numeric columns; pass `sheet`/`table` when charting a non-active sheet. Types: column, bar, line, pie, doughnut, area, scatter, bubble, radar, combo, histogram, pareto, waterfall, funnel, treemap, sunburst, boxWhisker, stock.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "range": {"type": "string", "description": "Optional source A1 range; omit to auto-bind the target table"},
                         "sheet": {"type": "string", "description": "Target worksheet name when acting on a non-active sheet"},
                         "table": {"description": "Optional table selector on the target sheet"},
-                        "type": {"type": "string", "description": "Chart type: column, bar, line, pie, doughnut, area, scatter, bubble, radar, combo, histogram, waterfall, funnel, treemap, sunburst, boxWhisker, stock"},
+                        "type": {"type": "string", "description": "Chart type: column, bar, line, pie, doughnut, area, scatter, bubble, radar, combo, histogram, pareto, waterfall, funnel, treemap, sunburst, boxWhisker, stock"},
                         "subtype": {"type": "string", "description": "Optional subtype: clustered, stacked, stacked100, markers"},
                         "title": {"type": "string", "description": "Descriptive chart title"},
                         "at": {"type": "string", "description": "Optional top-left anchor cell"},
@@ -1206,7 +1206,7 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             ),
             (
                 "edit_range",
-                "Range editing & clipboard: clear_all/contents/formats/comments/hyperlinks, copy, cut, paste, paste_special, fill_down/up/left/right/series, auto_fill, flash_fill, range_fill, move_range, format_painter, selection_stats.",
+                "Range editing & clipboard: clear_all/contents/formats/comments/hyperlinks, copy, copy_markdown, cut, paste, paste_special, fill_down/up/left/right/series, auto_fill, flash_fill, range_fill, move_range, format_painter, selection_stats.",
             ),
             ("find_replace", "Search & navigate: find, replace, go_to (cell/range/name), go_to_special (blanks/formulas/errors/constants/...)."),
             (
@@ -1248,7 +1248,7 @@ pub(crate) fn openai_tools(full_access: bool, allow_ui: bool) -> Value {
             ),
             (
                 "configure_view",
-                "View & windows: freeze_panes, freeze_top_row, freeze_first_column, unfreeze_panes, split, zoom, zoom_100, zoom_to_selection, gridlines, headings, formula_bar, show_zeros, right_to_left, show_sheet_tabs/outline_symbols/objects, ruler, normal, page_layout, page_break_preview, custom_views, status_bar, window management.",
+                "View & windows: freeze_panes, freeze_top_row, freeze_first_column, unfreeze_panes, split, zoom, zoom_100, zoom_to_selection, gridlines, headings, formula_bar, show_zeros, right_to_left, show_sheet_tabs/outline_symbols/objects, ruler, normal, page_layout, page_break_preview, show_page_breaks, custom_views, status_bar, window management.",
             ),
             (
                 "page_layout",
